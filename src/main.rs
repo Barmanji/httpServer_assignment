@@ -1,8 +1,11 @@
-use std::{io, net::SocketAddr, path::PathBuf, sync::Arc};
+use std::{io, net::SocketAddr, path::PathBuf, sync::Arc, time::Duration};
 
 use clap::Parser;
 use tokio::net::{TcpListener, TcpStream};
-use tokio::task::JoinHandle;
+use tokio::{
+    sync::{OwnedSemaphorePermit, Semaphore},
+    task::JoinHandle,
+};
 
 mod artifact;
 mod checksum;
@@ -32,6 +35,18 @@ struct Cli {
     /// TCP port on which the server will listen.
     #[arg(long, default_value_t = 8080)]
     port: u16,
+
+    /// Maximum accepted connections, including slow downloads.
+    #[arg(long, default_value_t = 1000)]
+    max_connections: usize,
+
+    /// Absolute seconds allowed to receive each request header.
+    #[arg(long, default_value_t = 10)]
+    header_timeout_secs: u64,
+
+    /// Seconds allowed without socket write progress.
+    #[arg(long, default_value_t = 60)]
+    write_timeout_secs: u64,
 }
 
 fn validate_root(root: &std::path::Path) -> Result<(), String> {
@@ -40,24 +55,60 @@ fn validate_root(root: &std::path::Path) -> Result<(), String> {
         .map_err(|error| format!("cannot access artifact root {}: {error}", root.display()))
 }
 
+fn validate_limits(cli: &Cli) -> io::Result<()> {
+    if cli.max_connections == 0
+        || cli.max_connections > Semaphore::MAX_PERMITS
+        || cli.header_timeout_secs == 0
+        || cli.write_timeout_secs == 0
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "connection and timeout limits must be positive and within supported bounds",
+        ));
+    }
+    Ok(())
+}
+
 async fn bind_listener(port: u16) -> io::Result<TcpListener> {
     TcpListener::bind(("0.0.0.0", port)).await
 }
 
+#[cfg(test)]
 async fn accept_connection(listener: &TcpListener) -> io::Result<(TcpStream, SocketAddr)> {
     listener.accept().await
 }
 
-fn spawn_connection(stream: TcpStream, root: Arc<ArtifactRoot>) -> JoinHandle<()> {
+async fn accept_limited(
+    listener: &TcpListener,
+    slots: Arc<Semaphore>,
+) -> io::Result<(TcpStream, SocketAddr, OwnedSemaphorePermit)> {
+    let permit = slots.acquire_owned().await.map_err(io::Error::other)?;
+    let (stream, peer) = listener.accept().await?;
+    Ok((stream, peer, permit))
+}
+
+fn spawn_connection(
+    stream: TcpStream,
+    root: Arc<ArtifactRoot>,
+    _permit: OwnedSemaphorePermit,
+    header_timeout: Duration,
+    write_timeout: Duration,
+) -> JoinHandle<()> {
     tokio::spawn(async move {
-        if let Err(error) = handle_connection(stream, root).await {
+        let _connection_slot = _permit;
+        if let Err(error) = handle_connection(stream, root, header_timeout, write_timeout).await {
             eprintln!("Connection error: {error}");
         }
     })
 }
 
-async fn handle_connection(mut stream: TcpStream, root: Arc<ArtifactRoot>) -> io::Result<()> {
-    let mut reader = RequestReader::new();
+async fn handle_connection(
+    mut stream: TcpStream,
+    root: Arc<ArtifactRoot>,
+    header_timeout: Duration,
+    write_timeout: Duration,
+) -> io::Result<()> {
+    let mut reader = RequestReader::new(header_timeout);
     loop {
         match reader.read_request(&mut stream).await {
             Ok(Some(request)) => {
@@ -81,7 +132,8 @@ async fn handle_connection(mut stream: TcpStream, root: Arc<ArtifactRoot>) -> io
                                 .header("If-None-Match")
                                 .is_some_and(|value| if_none_match_matches(value, etag.as_bytes()))
                             {
-                                write_not_modified(&mut stream, &etag, close).await?;
+                                write_not_modified(&mut stream, &etag, close, write_timeout)
+                                    .await?;
                                 if close {
                                     return Ok(());
                                 }
@@ -104,18 +156,26 @@ async fn handle_connection(mut stream: TcpStream, root: Arc<ArtifactRoot>) -> io
                                     .collect();
                                 match resolved.as_slice() {
                                     [] => {
-                                        write_unsatisfiable_range(&mut stream, length, close)
-                                            .await?;
+                                        write_unsatisfiable_range(
+                                            &mut stream,
+                                            length,
+                                            close,
+                                            write_timeout,
+                                        )
+                                        .await?;
                                     }
                                     [ByteRange::Closed { start, end }] => {
                                         write_range_headers(
                                             &mut stream,
-                                            *start,
-                                            *end,
+                                            &ByteRange::Closed {
+                                                start: *start,
+                                                end: *end,
+                                            },
                                             length,
                                             &digest,
                                             &etag,
                                             close,
+                                            write_timeout,
                                         )
                                         .await?;
                                         stream_file_range(
@@ -123,6 +183,7 @@ async fn handle_connection(mut stream: TcpStream, root: Arc<ArtifactRoot>) -> io
                                             &mut stream,
                                             *start,
                                             end - start + 1,
+                                            write_timeout,
                                         )
                                         .await?;
                                     }
@@ -137,6 +198,7 @@ async fn handle_connection(mut stream: TcpStream, root: Arc<ArtifactRoot>) -> io
                                             &digest,
                                             &etag,
                                             close,
+                                            write_timeout,
                                         )
                                         .await?;
                                         stream_multipart_ranges(
@@ -145,23 +207,45 @@ async fn handle_connection(mut stream: TcpStream, root: Arc<ArtifactRoot>) -> io
                                             &resolved,
                                             length,
                                             &boundary,
+                                            write_timeout,
                                         )
                                         .await?;
                                     }
                                 }
                             } else {
-                                write_file_headers(&mut stream, length, &digest, &etag, close)
-                                    .await?;
+                                write_file_headers(
+                                    &mut stream,
+                                    length,
+                                    &digest,
+                                    &etag,
+                                    close,
+                                    write_timeout,
+                                )
+                                .await?;
                                 if request.method == "GET" {
-                                    stream_file(file, &mut stream, length).await?;
+                                    stream_file(file, &mut stream, length, write_timeout).await?;
                                 }
                             }
                         }
                         Err(_) => {
-                            write_empty_response(&mut stream, Status::NotFound, close).await?
+                            write_empty_response(
+                                &mut stream,
+                                Status::NotFound,
+                                close,
+                                write_timeout,
+                            )
+                            .await?
                         }
                     },
-                    _ => write_empty_response(&mut stream, Status::MethodNotAllowed, close).await?,
+                    _ => {
+                        write_empty_response(
+                            &mut stream,
+                            Status::MethodNotAllowed,
+                            close,
+                            write_timeout,
+                        )
+                        .await?
+                    }
                 }
                 if close {
                     return Ok(());
@@ -174,7 +258,12 @@ async fn handle_connection(mut stream: TcpStream, root: Arc<ArtifactRoot>) -> io
                     io::ErrorKind::InvalidData | io::ErrorKind::UnexpectedEof
                 ) =>
             {
-                write_empty_response(&mut stream, Status::BadRequest, true).await?;
+                write_empty_response(&mut stream, Status::BadRequest, true, write_timeout).await?;
+                return Ok(());
+            }
+            Err(error) if error.kind() == io::ErrorKind::TimedOut => {
+                write_empty_response(&mut stream, Status::RequestTimeout, true, write_timeout)
+                    .await?;
                 return Ok(());
             }
             Err(error) => return Err(error),
@@ -193,14 +282,24 @@ fn if_none_match_matches(header: &[u8], current_etag: &[u8]) -> bool {
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cli = Cli::parse();
     validate_root(&cli.root)?;
+    validate_limits(&cli)?;
 
     let listener = bind_listener(cli.port).await?;
     let root = Arc::new(ArtifactRoot::open(&cli.root)?);
+    let slots = Arc::new(Semaphore::new(cli.max_connections));
+    let header_timeout = Duration::from_secs(cli.header_timeout_secs);
+    let write_timeout = Duration::from_secs(cli.write_timeout_secs);
     println!("Listening on {}", listener.local_addr()?);
 
     loop {
-        let (stream, peer) = accept_connection(&listener).await?;
+        let (stream, peer, permit) = accept_limited(&listener, Arc::clone(&slots)).await?;
         println!("Accepted TCP connection from {peer}");
-        spawn_connection(stream, Arc::clone(&root));
+        spawn_connection(
+            stream,
+            Arc::clone(&root),
+            permit,
+            header_timeout,
+            write_timeout,
+        );
     }
 }

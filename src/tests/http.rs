@@ -1,8 +1,12 @@
+use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpStream;
+
+use tokio::{net::TcpStream, sync::Semaphore};
 
 use crate::http::{RequestReader, parse_request};
-use crate::{accept_connection, bind_listener, spawn_connection, tests::empty_root};
+use crate::{
+    accept_connection, bind_listener, handle_connection, spawn_connection, tests::empty_root,
+};
 
 async fn connected_server_task() -> (TcpStream, tokio::task::JoinHandle<()>) {
     let root = empty_root();
@@ -14,7 +18,20 @@ async fn connected_server_task() -> (TcpStream, tokio::task::JoinHandle<()>) {
     let (server_stream, _) = accept_connection(&listener)
         .await
         .expect("server should accept client");
-    (client, spawn_connection(server_stream, root.root.clone()))
+    let permit = std::sync::Arc::new(Semaphore::new(1))
+        .acquire_owned()
+        .await
+        .expect("connection slot should be available");
+    (
+        client,
+        spawn_connection(
+            server_stream,
+            root.root.clone(),
+            permit,
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+        ),
+    )
 }
 
 // TEST:(Integration): Parses headers split across TCP writes.
@@ -34,7 +51,7 @@ async fn reads_a_fragmented_http_request() {
         .await
         .expect("first fragment should be sent");
     let read_task = tokio::spawn(async move {
-        let mut reader = RequestReader::new();
+        let mut reader = RequestReader::new(Duration::from_secs(5));
         reader.read_request(&mut server_stream).await
     });
     tokio::task::yield_now().await;
@@ -52,6 +69,69 @@ async fn reads_a_fragmented_http_request() {
     assert_eq!(request.method, "GET");
     assert_eq!(request.target, "/update.bin");
     assert_eq!(request.header("range"), Some(&b"bytes=0-99"[..]));
+}
+
+// TEST:(Integration): Absolute header deadline stops slow clients.
+#[tokio::test]
+async fn request_header_deadline_expires_despite_partial_input() {
+    let listener = bind_listener(0).await.expect("listener should bind");
+    let port = listener.local_addr().expect("listener address").port();
+    let mut client = TcpStream::connect(("127.0.0.1", port))
+        .await
+        .expect("client should connect");
+    let (mut server, _) = accept_connection(&listener)
+        .await
+        .expect("server should accept client");
+    client
+        .write_all(b"GET / HTTP/1.1\r\nHost:")
+        .await
+        .expect("partial request should be sent");
+
+    let mut reader = RequestReader::new(Duration::from_millis(30));
+    let error = reader
+        .read_request(&mut server)
+        .await
+        .expect_err("incomplete headers should expire");
+
+    assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
+}
+
+// TEST:(Integration): Expired header deadline returns 408.
+#[tokio::test]
+async fn server_returns_request_timeout_for_slow_headers() {
+    let root = empty_root();
+    let listener = bind_listener(0).await.expect("listener should bind");
+    let port = listener.local_addr().expect("listener address").port();
+    let mut client = TcpStream::connect(("127.0.0.1", port))
+        .await
+        .expect("client should connect");
+    let (server, _) = accept_connection(&listener)
+        .await
+        .expect("server should accept client");
+    let task = tokio::spawn(handle_connection(
+        server,
+        root.root.clone(),
+        Duration::from_millis(20),
+        Duration::from_secs(1),
+    ));
+    client
+        .write_all(b"GET / HTTP/1.1\r\nHost:")
+        .await
+        .expect("partial request should be sent");
+
+    let mut response = Vec::new();
+    client
+        .read_to_end(&mut response)
+        .await
+        .expect("timeout response should be received");
+    task.await
+        .expect("server task should finish")
+        .expect("timeout should be handled with an HTTP response");
+
+    assert_eq!(
+        response,
+        b"HTTP/1.1 408 Request Timeout\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+    );
 }
 
 // TEST:(unit): Rejects ambiguous and unsupported request framing.

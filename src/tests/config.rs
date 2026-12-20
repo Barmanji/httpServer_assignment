@@ -2,7 +2,7 @@ use std::path::PathBuf;
 
 use clap::Parser;
 
-use crate::{Cli, validate_root};
+use crate::{Cli, validate_limits, validate_root};
 
 // TEST:(unit): Parses explicit CLI root and port.
 #[test]
@@ -12,6 +12,42 @@ fn parses_root_and_port_from_command_line() {
 
     assert_eq!(cli.root, PathBuf::from("./artifacts"));
     assert_eq!(cli.port, 8080);
+}
+
+// TEST:(unit): Parses connection and timeout limits.
+#[test]
+fn parses_resource_limits_from_command_line() {
+    let cli = Cli::try_parse_from([
+        "artifact-server",
+        "--root",
+        "./artifacts",
+        "--max-connections",
+        "24",
+        "--header-timeout-secs",
+        "7",
+        "--write-timeout-secs",
+        "45",
+    ])
+    .expect("resource limits should parse");
+
+    assert_eq!(cli.max_connections, 24);
+    assert_eq!(cli.header_timeout_secs, 7);
+    assert_eq!(cli.write_timeout_secs, 45);
+}
+
+// TEST:(unit): Rejects zero connection and timeout limits.
+#[test]
+fn rejects_zero_resource_limits() {
+    let cli = Cli::try_parse_from([
+        "artifact-server",
+        "--root",
+        "./artifacts",
+        "--max-connections",
+        "0",
+    ])
+    .expect("zero should parse before semantic validation");
+
+    assert!(validate_limits(&cli).is_err());
 }
 
 // TEST:(unit): Rejects a missing artifact directory.

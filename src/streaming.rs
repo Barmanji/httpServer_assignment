@@ -1,12 +1,18 @@
-use std::io::{self, SeekFrom};
+use std::{
+    io::{self, SeekFrom},
+    time::Duration,
+};
 
 use tokio::{
     fs::File,
-    io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt},
+    io::{AsyncReadExt, AsyncSeekExt},
     net::TcpStream,
 };
 
-use crate::{http::write_multipart_part_headers, range::ByteRange};
+use crate::{
+    http::{write_all_with_progress, write_multipart_part_headers},
+    range::ByteRange,
+};
 
 const STREAM_BUFFER_BYTES: usize = 16 * 1024;
 
@@ -18,8 +24,9 @@ pub(crate) async fn stream_file(
     file: std::fs::File,
     output: &mut TcpStream,
     length: u64,
+    progress_timeout: Duration,
 ) -> io::Result<()> {
-    stream_file_range(file, output, 0, length).await
+    stream_file_range(file, output, 0, length, progress_timeout).await
 }
 
 pub(crate) async fn stream_file_range(
@@ -27,6 +34,7 @@ pub(crate) async fn stream_file_range(
     output: &mut TcpStream,
     offset: u64,
     length: u64,
+    progress_timeout: Duration,
 ) -> io::Result<()> {
     let mut file = File::from_std(file);
     file.seek(SeekFrom::Start(offset)).await?;
@@ -43,7 +51,7 @@ pub(crate) async fn stream_file_range(
                 "artifact became shorter while streaming",
             ));
         }
-        output.write_all(&buffer[..read]).await?;
+        write_all_with_progress(output, &buffer[..read], progress_timeout).await?;
         remaining -= read as u64;
     }
 
@@ -56,6 +64,7 @@ pub(crate) async fn stream_multipart_ranges(
     ranges: &[ByteRange],
     total: u64,
     boundary: &str,
+    progress_timeout: Duration,
 ) -> io::Result<()> {
     for range in ranges {
         let ByteRange::Closed { start, end } = range else {
@@ -64,11 +73,22 @@ pub(crate) async fn stream_multipart_ranges(
                 "multipart range was not resolved",
             ));
         };
-        write_multipart_part_headers(output, boundary, *start, *end, total).await?;
-        stream_file_range(file.try_clone()?, output, *start, end - start + 1).await?;
-        output.write_all(b"\r\n").await?;
+        write_multipart_part_headers(output, boundary, *start, *end, total, progress_timeout)
+            .await?;
+        stream_file_range(
+            file.try_clone()?,
+            output,
+            *start,
+            end - start + 1,
+            progress_timeout,
+        )
+        .await?;
+        write_all_with_progress(output, b"\r\n", progress_timeout).await?;
     }
-    output
-        .write_all(format!("--{boundary}--\r\n").as_bytes())
-        .await
+    write_all_with_progress(
+        output,
+        format!("--{boundary}--\r\n").as_bytes(),
+        progress_timeout,
+    )
+    .await
 }

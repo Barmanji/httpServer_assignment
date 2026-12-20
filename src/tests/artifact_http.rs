@@ -1,7 +1,9 @@
+use std::time::Duration;
 use std::{
     fs,
     path::PathBuf,
     sync::Arc,
+    sync::atomic::{AtomicU64, Ordering},
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -14,14 +16,19 @@ use crate::{accept_connection, artifact::ArtifactRoot, bind_listener, handle_con
 
 struct Fixture(PathBuf);
 
+static NEXT_FIXTURE: AtomicU64 = AtomicU64::new(0);
+
 impl Fixture {
     fn new() -> Self {
         let stamp = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let path =
-            std::env::temp_dir().join(format!("artifact-http-{}-{stamp}", std::process::id()));
+        let sequence = NEXT_FIXTURE.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "artifact-http-{}-{stamp}-{sequence}",
+            std::process::id()
+        ));
         fs::create_dir(&path).unwrap();
         Self(path)
     }
@@ -49,7 +56,12 @@ async fn request_with_headers(root: Arc<ArtifactRoot>, method: &str, headers: &s
     let port = listener.local_addr().unwrap().port();
     let mut client = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
     let (server, _) = accept_connection(&listener).await.unwrap();
-    let task = tokio::spawn(handle_connection(server, root));
+    let task = tokio::spawn(handle_connection(
+        server,
+        root,
+        Duration::from_secs(5),
+        Duration::from_secs(5),
+    ));
     client
         .write_all(
             format!(

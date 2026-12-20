@@ -1,13 +1,15 @@
 use std::{
     fs,
     path::PathBuf,
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-use tokio::io::AsyncReadExt;
+use tokio::io::{AsyncReadExt, duplex};
 use tokio::net::TcpStream;
 
-use crate::{accept_connection, bind_listener, streaming::stream_file};
+use crate::{
+    accept_connection, bind_listener, http::write_all_with_progress, streaming::stream_file,
+};
 
 struct Fixture(PathBuf);
 
@@ -44,10 +46,24 @@ async fn streams_exact_file_body_without_changing_bytes() {
     let port = listener.local_addr().unwrap().port();
     let mut client = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
     let (mut server, _) = accept_connection(&listener).await.unwrap();
-    let send = tokio::spawn(async move { stream_file(file, &mut server, expected_length).await });
+    let send = tokio::spawn(async move {
+        stream_file(file, &mut server, expected_length, Duration::from_secs(5)).await
+    });
 
     let mut received = Vec::new();
     client.read_to_end(&mut received).await.unwrap();
     send.await.unwrap().unwrap();
     assert_eq!(received, expected);
+}
+
+// TEST:(unit): Stalled writers hit their progress deadline.
+#[tokio::test]
+async fn stalled_writer_returns_timed_out_error() {
+    let (mut writer, _reader) = duplex(1);
+
+    let error = write_all_with_progress(&mut writer, b"too much", Duration::from_millis(20))
+        .await
+        .expect_err("full duplex buffer should stall the write");
+
+    assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
 }

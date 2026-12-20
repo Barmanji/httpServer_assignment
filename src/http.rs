@@ -1,7 +1,10 @@
-use std::io;
+use std::{io, time::Duration};
 
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
+use tokio::{
+    io::{AsyncReadExt, AsyncWrite, AsyncWriteExt},
+    time::{Instant, timeout, timeout_at},
+};
 
 use crate::range::ByteRange;
 
@@ -37,6 +40,31 @@ pub(crate) enum Status {
     BadRequest,
     NotFound,
     MethodNotAllowed,
+    RequestTimeout,
+}
+
+pub(crate) async fn write_all_with_progress<W>(
+    writer: &mut W,
+    bytes: &[u8],
+    progress_timeout: Duration,
+) -> io::Result<()>
+where
+    W: AsyncWrite + Unpin,
+{
+    let mut written = 0;
+    while written < bytes.len() {
+        let count = timeout(progress_timeout, writer.write(&bytes[written..]))
+            .await
+            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "socket write stalled"))??;
+        if count == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::WriteZero,
+                "socket closed during write",
+            ));
+        }
+        written += count;
+    }
+    Ok(())
 }
 
 pub(crate) async fn write_file_headers(
@@ -45,41 +73,49 @@ pub(crate) async fn write_file_headers(
     digest: &str,
     etag: &str,
     close: bool,
+    progress_timeout: Duration,
 ) -> io::Result<()> {
     let connection = if close { "Connection: close\r\n" } else { "" };
     let head = format!(
         "HTTP/1.1 200 OK\r\nContent-Length: {length}\r\nContent-Type: application/octet-stream\r\nAccept-Ranges: bytes\r\nETag: {etag}\r\nRepr-Digest: {digest}\r\n{connection}\r\n"
     );
-    stream.write_all(head.as_bytes()).await
+    write_all_with_progress(stream, head.as_bytes(), progress_timeout).await
 }
 
 pub(crate) async fn write_range_headers(
     stream: &mut TcpStream,
-    start: u64,
-    end: u64,
+    range: &ByteRange,
     total: u64,
     digest: &str,
     etag: &str,
     close: bool,
+    progress_timeout: Duration,
 ) -> io::Result<()> {
+    let ByteRange::Closed { start, end } = range else {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "response range must be resolved",
+        ));
+    };
     let length = end - start + 1;
     let connection = if close { "Connection: close\r\n" } else { "" };
     let head = format!(
         "HTTP/1.1 206 Partial Content\r\nContent-Length: {length}\r\nContent-Range: bytes {start}-{end}/{total}\r\nContent-Type: application/octet-stream\r\nAccept-Ranges: bytes\r\nETag: {etag}\r\nRepr-Digest: {digest}\r\n{connection}\r\n"
     );
-    stream.write_all(head.as_bytes()).await
+    write_all_with_progress(stream, head.as_bytes(), progress_timeout).await
 }
 
 pub(crate) async fn write_unsatisfiable_range(
     stream: &mut TcpStream,
     total: u64,
     close: bool,
+    progress_timeout: Duration,
 ) -> io::Result<()> {
     let connection = if close { "Connection: close\r\n" } else { "" };
     let head = format!(
         "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Length: 0\r\nContent-Range: bytes */{total}\r\n{connection}\r\n"
     );
-    stream.write_all(head.as_bytes()).await
+    write_all_with_progress(stream, head.as_bytes(), progress_timeout).await
 }
 
 pub(crate) fn new_multipart_boundary() -> io::Result<String> {
@@ -131,22 +167,24 @@ pub(crate) async fn write_multipart_headers(
     digest: &str,
     etag: &str,
     close: bool,
+    progress_timeout: Duration,
 ) -> io::Result<()> {
     let connection = if close { "Connection: close\r\n" } else { "" };
     let head = format!(
         "HTTP/1.1 206 Partial Content\r\nContent-Length: {length}\r\nContent-Type: multipart/byteranges; boundary={boundary}\r\nAccept-Ranges: bytes\r\nETag: {etag}\r\nRepr-Digest: {digest}\r\n{connection}\r\n"
     );
-    stream.write_all(head.as_bytes()).await
+    write_all_with_progress(stream, head.as_bytes(), progress_timeout).await
 }
 
 pub(crate) async fn write_not_modified(
     stream: &mut TcpStream,
     etag: &str,
     close: bool,
+    progress_timeout: Duration,
 ) -> io::Result<()> {
     let connection = if close { "Connection: close\r\n" } else { "" };
     let head = format!("HTTP/1.1 304 Not Modified\r\nETag: {etag}\r\n{connection}\r\n");
-    stream.write_all(head.as_bytes()).await
+    write_all_with_progress(stream, head.as_bytes(), progress_timeout).await
 }
 
 pub(crate) async fn write_multipart_part_headers(
@@ -155,26 +193,29 @@ pub(crate) async fn write_multipart_part_headers(
     start: u64,
     end: u64,
     total: u64,
+    progress_timeout: Duration,
 ) -> io::Result<()> {
     let head = format!(
         "--{boundary}\r\nContent-Type: application/octet-stream\r\nContent-Range: bytes {start}-{end}/{total}\r\n\r\n"
     );
-    stream.write_all(head.as_bytes()).await
+    write_all_with_progress(stream, head.as_bytes(), progress_timeout).await
 }
 
 pub(crate) async fn write_empty_response(
     stream: &mut TcpStream,
     status: Status,
     close: bool,
+    progress_timeout: Duration,
 ) -> io::Result<()> {
     let (status_line, allow) = match status {
         Status::BadRequest => ("HTTP/1.1 400 Bad Request", ""),
         Status::NotFound => ("HTTP/1.1 404 Not Found", ""),
         Status::MethodNotAllowed => ("HTTP/1.1 405 Method Not Allowed", "Allow: GET, HEAD\r\n"),
+        Status::RequestTimeout => ("HTTP/1.1 408 Request Timeout", ""),
     };
     let connection = if close { "Connection: close\r\n" } else { "" };
     let head = format!("{status_line}\r\nContent-Length: 0\r\n{allow}{connection}\r\n");
-    stream.write_all(head.as_bytes()).await
+    write_all_with_progress(stream, head.as_bytes(), progress_timeout).await
 }
 
 fn invalid_request(message: &'static str) -> io::Error {
@@ -258,13 +299,15 @@ pub(crate) fn parse_request(bytes: &[u8]) -> io::Result<Option<(Request, usize)>
 pub(crate) struct RequestReader {
     buffer: [u8; MAX_HEADER_BYTES],
     used: usize,
+    header_timeout: Duration,
 }
 
 impl RequestReader {
-    pub(crate) fn new() -> Self {
+    pub(crate) fn new(header_timeout: Duration) -> Self {
         Self {
             buffer: [0; MAX_HEADER_BYTES],
             used: 0,
+            header_timeout,
         }
     }
 
@@ -272,6 +315,7 @@ impl RequestReader {
         &mut self,
         stream: &mut TcpStream,
     ) -> io::Result<Option<Request>> {
+        let deadline = Instant::now() + self.header_timeout;
         loop {
             if let Some((request, header_end)) = parse_request(&self.buffer[..self.used])? {
                 self.buffer.copy_within(header_end..self.used, 0);
@@ -282,7 +326,11 @@ impl RequestReader {
                 return Err(invalid_request("HTTP headers exceed 8 KiB"));
             }
 
-            let count = stream.read(&mut self.buffer[self.used..]).await?;
+            let count = timeout_at(deadline, stream.read(&mut self.buffer[self.used..]))
+                .await
+                .map_err(|_| {
+                    io::Error::new(io::ErrorKind::TimedOut, "request header timed out")
+                })??;
             if count == 0 {
                 return if self.used == 0 {
                     Ok(None)
