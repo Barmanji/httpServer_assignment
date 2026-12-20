@@ -52,6 +52,15 @@ async fn request_with_range(root: Arc<ArtifactRoot>, method: &str, range: Option
 }
 
 async fn request_with_headers(root: Arc<ArtifactRoot>, method: &str, headers: &str) -> Vec<u8> {
+    request_with_rate(root, method, headers, None).await
+}
+
+async fn request_with_rate(
+    root: Arc<ArtifactRoot>,
+    method: &str,
+    headers: &str,
+    rate_limit: Option<u64>,
+) -> Vec<u8> {
     let listener = bind_listener(0).await.unwrap();
     let port = listener.local_addr().unwrap().port();
     let mut client = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
@@ -61,6 +70,7 @@ async fn request_with_headers(root: Arc<ArtifactRoot>, method: &str, headers: &s
         root,
         Duration::from_secs(5),
         Duration::from_secs(5),
+        rate_limit,
     ));
     client
         .write_all(
@@ -75,6 +85,21 @@ async fn request_with_headers(root: Arc<ArtifactRoot>, method: &str, headers: &s
     client.read_to_end(&mut response).await.unwrap();
     task.await.unwrap().unwrap();
     response
+}
+
+// TEST:(Integration): Configured rate paces streamed artifact body.
+#[tokio::test]
+async fn rate_limit_paces_artifact_transfer() {
+    let fixture = Fixture::new();
+    let contents = vec![b'x'; 1_500];
+    fs::write(fixture.0.join("update.bin"), &contents).unwrap();
+    let root = Arc::new(ArtifactRoot::open(&fixture.0).unwrap());
+    let started = std::time::Instant::now();
+
+    let response = request_with_rate(root, "GET", "", Some(1_000)).await;
+
+    assert!(started.elapsed() >= Duration::from_millis(400));
+    assert!(response.ends_with(&contents));
 }
 
 // TEST:(Integration): Strong ETag identifies the exact artifact bytes.

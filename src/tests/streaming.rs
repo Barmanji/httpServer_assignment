@@ -47,7 +47,15 @@ async fn streams_exact_file_body_without_changing_bytes() {
     let mut client = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
     let (mut server, _) = accept_connection(&listener).await.unwrap();
     let send = tokio::spawn(async move {
-        stream_file(file, &mut server, expected_length, Duration::from_secs(5)).await
+        let mut limiter = None;
+        stream_file(
+            file,
+            &mut server,
+            expected_length,
+            Duration::from_secs(5),
+            &mut limiter,
+        )
+        .await
     });
 
     let mut received = Vec::new();

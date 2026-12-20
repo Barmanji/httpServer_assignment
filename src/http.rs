@@ -187,20 +187,6 @@ pub(crate) async fn write_not_modified(
     write_all_with_progress(stream, head.as_bytes(), progress_timeout).await
 }
 
-pub(crate) async fn write_multipart_part_headers(
-    stream: &mut TcpStream,
-    boundary: &str,
-    start: u64,
-    end: u64,
-    total: u64,
-    progress_timeout: Duration,
-) -> io::Result<()> {
-    let head = format!(
-        "--{boundary}\r\nContent-Type: application/octet-stream\r\nContent-Range: bytes {start}-{end}/{total}\r\n\r\n"
-    );
-    write_all_with_progress(stream, head.as_bytes(), progress_timeout).await
-}
-
 pub(crate) async fn write_empty_response(
     stream: &mut TcpStream,
     status: Status,

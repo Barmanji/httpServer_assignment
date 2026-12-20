@@ -84,6 +84,7 @@ async fn connection_tasks_finish_independently() {
         Arc::new(Semaphore::new(1)).acquire_owned().await.unwrap(),
         Duration::from_secs(5),
         Duration::from_secs(5),
+        None,
     );
 
     let second_client = TcpStream::connect(("127.0.0.1", port))
@@ -98,6 +99,7 @@ async fn connection_tasks_finish_independently() {
         Arc::new(Semaphore::new(1)).acquire_owned().await.unwrap(),
         Duration::from_secs(5),
         Duration::from_secs(5),
+        None,
     );
 
     drop(second_client);

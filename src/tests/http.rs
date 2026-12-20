@@ -30,6 +30,7 @@ async fn connected_server_task() -> (TcpStream, tokio::task::JoinHandle<()>) {
             permit,
             Duration::from_secs(5),
             Duration::from_secs(5),
+            None,
         ),
     )
 }
@@ -113,6 +114,7 @@ async fn server_returns_request_timeout_for_slow_headers() {
         root.root.clone(),
         Duration::from_millis(20),
         Duration::from_secs(1),
+        None,
     ));
     client
         .write_all(b"GET / HTTP/1.1\r\nHost:")

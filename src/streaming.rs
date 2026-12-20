@@ -9,10 +9,7 @@ use tokio::{
     net::TcpStream,
 };
 
-use crate::{
-    http::{write_all_with_progress, write_multipart_part_headers},
-    range::ByteRange,
-};
+use crate::{http::write_all_with_progress, range::ByteRange, rate_limit::BandwidthLimiter};
 
 const STREAM_BUFFER_BYTES: usize = 16 * 1024;
 
@@ -25,8 +22,9 @@ pub(crate) async fn stream_file(
     output: &mut TcpStream,
     length: u64,
     progress_timeout: Duration,
+    limiter: &mut Option<BandwidthLimiter>,
 ) -> io::Result<()> {
-    stream_file_range(file, output, 0, length, progress_timeout).await
+    stream_file_range(file, output, 0, length, progress_timeout, limiter).await
 }
 
 pub(crate) async fn stream_file_range(
@@ -35,6 +33,7 @@ pub(crate) async fn stream_file_range(
     offset: u64,
     length: u64,
     progress_timeout: Duration,
+    limiter: &mut Option<BandwidthLimiter>,
 ) -> io::Result<()> {
     let mut file = File::from_std(file);
     file.seek(SeekFrom::Start(offset)).await?;
@@ -51,7 +50,7 @@ pub(crate) async fn stream_file_range(
                 "artifact became shorter while streaming",
             ));
         }
-        write_all_with_progress(output, &buffer[..read], progress_timeout).await?;
+        write_body(output, &buffer[..read], progress_timeout, limiter).await?;
         remaining -= read as u64;
     }
 
@@ -65,6 +64,7 @@ pub(crate) async fn stream_multipart_ranges(
     total: u64,
     boundary: &str,
     progress_timeout: Duration,
+    limiter: &mut Option<BandwidthLimiter>,
 ) -> io::Result<()> {
     for range in ranges {
         let ByteRange::Closed { start, end } = range else {
@@ -73,22 +73,43 @@ pub(crate) async fn stream_multipart_ranges(
                 "multipart range was not resolved",
             ));
         };
-        write_multipart_part_headers(output, boundary, *start, *end, total, progress_timeout)
-            .await?;
+        let part_header = format!(
+            "--{boundary}\r\nContent-Type: application/octet-stream\r\nContent-Range: bytes {start}-{end}/{total}\r\n\r\n"
+        );
+        write_body(output, part_header.as_bytes(), progress_timeout, limiter).await?;
         stream_file_range(
             file.try_clone()?,
             output,
             *start,
             end - start + 1,
             progress_timeout,
+            limiter,
         )
         .await?;
-        write_all_with_progress(output, b"\r\n", progress_timeout).await?;
+        write_body(output, b"\r\n", progress_timeout, limiter).await?;
     }
-    write_all_with_progress(
+    write_body(
         output,
         format!("--{boundary}--\r\n").as_bytes(),
         progress_timeout,
+        limiter,
     )
     .await
+}
+
+async fn write_body(
+    output: &mut TcpStream,
+    bytes: &[u8],
+    progress_timeout: Duration,
+    limiter: &mut Option<BandwidthLimiter>,
+) -> io::Result<()> {
+    let Some(limiter) = limiter.as_mut() else {
+        return write_all_with_progress(output, bytes, progress_timeout).await;
+    };
+    let chunk_size = limiter.max_chunk_bytes(bytes.len());
+    for chunk in bytes.chunks(chunk_size) {
+        limiter.acquire(chunk.len()).await;
+        write_all_with_progress(output, chunk, progress_timeout).await?;
+    }
+    Ok(())
 }

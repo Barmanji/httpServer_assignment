@@ -36,4 +36,5 @@ mod config;
 mod connection;
 mod http;
 mod range;
+mod rate_limit;
 mod streaming;

@@ -27,12 +27,15 @@ fn parses_resource_limits_from_command_line() {
         "7",
         "--write-timeout-secs",
         "45",
+        "--rate-limit",
+        "102400",
     ])
     .expect("resource limits should parse");
 
     assert_eq!(cli.max_connections, 24);
     assert_eq!(cli.header_timeout_secs, 7);
     assert_eq!(cli.write_timeout_secs, 45);
+    assert_eq!(cli.rate_limit, Some(102_400));
 }
 
 // TEST:(unit): Rejects zero connection and timeout limits.
@@ -48,6 +51,16 @@ fn rejects_zero_resource_limits() {
     .expect("zero should parse before semantic validation");
 
     assert!(validate_limits(&cli).is_err());
+
+    let zero_rate = Cli::try_parse_from([
+        "artifact-server",
+        "--root",
+        "./artifacts",
+        "--rate-limit",
+        "0",
+    ])
+    .expect("zero rate should parse before semantic validation");
+    assert!(validate_limits(&zero_rate).is_err());
 }
 
 // TEST:(unit): Rejects a missing artifact directory.

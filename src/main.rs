@@ -11,6 +11,7 @@ mod artifact;
 mod checksum;
 mod http;
 mod range;
+mod rate_limit;
 mod streaming;
 #[cfg(test)]
 mod tests;
@@ -47,6 +48,10 @@ struct Cli {
     /// Seconds allowed without socket write progress.
     #[arg(long, default_value_t = 60)]
     write_timeout_secs: u64,
+
+    /// Optional per-connection body rate in bytes per second.
+    #[arg(long)]
+    rate_limit: Option<u64>,
 }
 
 fn validate_root(root: &std::path::Path) -> Result<(), String> {
@@ -60,6 +65,7 @@ fn validate_limits(cli: &Cli) -> io::Result<()> {
         || cli.max_connections > Semaphore::MAX_PERMITS
         || cli.header_timeout_secs == 0
         || cli.write_timeout_secs == 0
+        || cli.rate_limit == Some(0)
     {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -93,10 +99,13 @@ fn spawn_connection(
     _permit: OwnedSemaphorePermit,
     header_timeout: Duration,
     write_timeout: Duration,
+    rate_limit: Option<u64>,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
         let _connection_slot = _permit;
-        if let Err(error) = handle_connection(stream, root, header_timeout, write_timeout).await {
+        if let Err(error) =
+            handle_connection(stream, root, header_timeout, write_timeout, rate_limit).await
+        {
             eprintln!("Connection error: {error}");
         }
     })
@@ -107,8 +116,12 @@ async fn handle_connection(
     root: Arc<ArtifactRoot>,
     header_timeout: Duration,
     write_timeout: Duration,
+    rate_limit: Option<u64>,
 ) -> io::Result<()> {
     let mut reader = RequestReader::new(header_timeout);
+    let mut limiter = rate_limit
+        .map(rate_limit::BandwidthLimiter::new)
+        .transpose()?;
     loop {
         match reader.read_request(&mut stream).await {
             Ok(Some(request)) => {
@@ -184,6 +197,7 @@ async fn handle_connection(
                                             *start,
                                             end - start + 1,
                                             write_timeout,
+                                            &mut limiter,
                                         )
                                         .await?;
                                     }
@@ -208,6 +222,7 @@ async fn handle_connection(
                                             length,
                                             &boundary,
                                             write_timeout,
+                                            &mut limiter,
                                         )
                                         .await?;
                                     }
@@ -223,7 +238,14 @@ async fn handle_connection(
                                 )
                                 .await?;
                                 if request.method == "GET" {
-                                    stream_file(file, &mut stream, length, write_timeout).await?;
+                                    stream_file(
+                                        file,
+                                        &mut stream,
+                                        length,
+                                        write_timeout,
+                                        &mut limiter,
+                                    )
+                                    .await?;
                                 }
                             }
                         }
@@ -300,6 +322,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             permit,
             header_timeout,
             write_timeout,
+            cli.rate_limit,
         );
     }
 }
