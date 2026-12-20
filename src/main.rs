@@ -3,8 +3,8 @@ use std::{io, net::SocketAddr, path::PathBuf, sync::Arc, time::Duration};
 use clap::Parser;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::{
-    sync::{OwnedSemaphorePermit, Semaphore},
-    task::JoinHandle,
+    sync::{OwnedSemaphorePermit, Semaphore, watch},
+    task::JoinSet,
 };
 
 mod artifact;
@@ -95,6 +95,7 @@ async fn accept_limited(
     Ok((stream, peer, permit))
 }
 
+#[cfg(test)]
 fn spawn_connection(
     stream: TcpStream,
     root: Arc<ArtifactRoot>,
@@ -103,8 +104,10 @@ fn spawn_connection(
     write_timeout: Duration,
     rate_limit: Option<u64>,
     metrics: Arc<Metrics>,
-) -> JoinHandle<()> {
+) -> tokio::task::JoinHandle<()> {
+    let (shutdown_sender, shutdown) = watch::channel(false);
     tokio::spawn(async move {
+        let _shutdown_sender = shutdown_sender;
         let _connection_slot = _permit;
         if let Err(error) = handle_connection(
             stream,
@@ -113,6 +116,7 @@ fn spawn_connection(
             write_timeout,
             rate_limit,
             metrics,
+            shutdown,
         )
         .await
         {
@@ -128,6 +132,7 @@ async fn handle_connection(
     write_timeout: Duration,
     rate_limit: Option<u64>,
     metrics: Arc<Metrics>,
+    mut shutdown: watch::Receiver<bool>,
 ) -> io::Result<()> {
     let _connection = metrics.connection_started();
     let mut reader = RequestReader::new(header_timeout);
@@ -135,7 +140,19 @@ async fn handle_connection(
         .map(rate_limit::BandwidthLimiter::new)
         .transpose()?;
     loop {
-        match reader.read_request(&mut stream).await {
+        if *shutdown.borrow() {
+            return Ok(());
+        }
+        let request_result = tokio::select! {
+            result = reader.read_request(&mut stream) => result,
+            changed = shutdown.changed() => {
+                if changed.is_err() || *shutdown.borrow() {
+                    return Ok(());
+                }
+                continue;
+            }
+        };
+        match request_result {
             Ok(Some(request)) => {
                 let host = request
                     .header("Host")
@@ -350,6 +367,22 @@ async fn handle_connection(
     }
 }
 
+async fn wait_for_shutdown() -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        let mut terminate =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+        tokio::select! {
+            result = tokio::signal::ctrl_c() => result,
+            _ = terminate.recv() => Ok(()),
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        tokio::signal::ctrl_c().await
+    }
+}
+
 fn if_none_match_matches(header: &[u8], current_etag: &[u8]) -> bool {
     header.split(|byte| *byte == b',').any(|candidate| {
         let candidate = candidate.trim_ascii();
@@ -367,21 +400,50 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let root = Arc::new(ArtifactRoot::open(&cli.root)?);
     let slots = Arc::new(Semaphore::new(cli.max_connections));
     let metrics = Arc::new(Metrics::new());
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let mut connections = JoinSet::new();
     let header_timeout = Duration::from_secs(cli.header_timeout_secs);
     let write_timeout = Duration::from_secs(cli.write_timeout_secs);
     println!("Listening on {}", listener.local_addr()?);
+    let shutdown_signal = wait_for_shutdown();
+    tokio::pin!(shutdown_signal);
 
     loop {
-        let (stream, peer, permit) = accept_limited(&listener, Arc::clone(&slots)).await?;
-        println!("Accepted TCP connection from {peer}");
-        spawn_connection(
-            stream,
-            Arc::clone(&root),
-            permit,
-            header_timeout,
-            write_timeout,
-            cli.rate_limit,
-            Arc::clone(&metrics),
-        );
+        tokio::select! {
+            signal = &mut shutdown_signal => {
+                signal?;
+                println!("Shutdown requested; draining active connections");
+                break;
+            }
+            accepted = accept_limited(&listener, Arc::clone(&slots)) => {
+                let (stream, peer, permit) = accepted?;
+                println!("Accepted TCP connection from {peer}");
+                let task_root = Arc::clone(&root);
+                let task_metrics = Arc::clone(&metrics);
+                let task_shutdown = shutdown_rx.clone();
+                connections.spawn(async move {
+                    let _connection_slot = permit;
+                    if let Err(error) = handle_connection(
+                        stream, task_root, header_timeout, write_timeout, cli.rate_limit,
+                        task_metrics, task_shutdown,
+                    ).await {
+                        eprintln!("Connection error: {error}");
+                    }
+                });
+            }
+            Some(result) = connections.join_next(), if !connections.is_empty() => {
+                if let Err(error) = result {
+                    eprintln!("Connection task failed: {error}");
+                }
+            }
+        }
     }
+
+    shutdown_tx.send_replace(true);
+    while let Some(result) = connections.join_next().await {
+        if let Err(error) = result {
+            eprintln!("Connection task failed: {error}");
+        }
+    }
+    Ok(())
 }

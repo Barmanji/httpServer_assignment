@@ -43,6 +43,7 @@ async fn metrics_endpoint_returns_prometheus_text() {
     let (server, _) = accept_connection(&listener)
         .await
         .expect("server should accept client");
+    let (_shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
     let task = tokio::spawn(handle_connection(
         server,
         root.root.clone(),
@@ -50,6 +51,7 @@ async fn metrics_endpoint_returns_prometheus_text() {
         std::time::Duration::from_secs(1),
         None,
         Arc::clone(&metrics),
+        shutdown_rx,
     ));
     client
         .write_all(b"GET /metrics HTTP/1.1\r\nHost: local\r\nConnection: close\r\n\r\n")

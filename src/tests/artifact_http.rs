@@ -65,6 +65,7 @@ async fn request_with_rate(
     let port = listener.local_addr().unwrap().port();
     let mut client = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
     let (server, _) = accept_connection(&listener).await.unwrap();
+    let (_shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
     let task = tokio::spawn(handle_connection(
         server,
         root,
@@ -72,6 +73,7 @@ async fn request_with_rate(
         Duration::from_secs(5),
         rate_limit,
         Arc::new(crate::metrics::Metrics::new()),
+        shutdown_rx,
     ));
     client
         .write_all(

@@ -1,7 +1,10 @@
 use std::{
     fs,
     path::PathBuf,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -12,12 +15,18 @@ pub(crate) struct EmptyRoot {
     path: PathBuf,
 }
 
+static NEXT_ROOT_ID: AtomicUsize = AtomicUsize::new(0);
+
 pub(crate) fn empty_root() -> EmptyRoot {
     let stamp = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap()
         .as_nanos();
-    let path = std::env::temp_dir().join(format!("artifact-empty-{}-{stamp}", std::process::id()));
+    let sequence = NEXT_ROOT_ID.fetch_add(1, Ordering::Relaxed);
+    let path = std::env::temp_dir().join(format!(
+        "artifact-empty-{}-{stamp}-{sequence}",
+        std::process::id()
+    ));
     fs::create_dir(&path).unwrap();
     let root = Arc::new(ArtifactRoot::open(&path).unwrap());
     EmptyRoot { root, path }

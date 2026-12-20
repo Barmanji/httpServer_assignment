@@ -111,6 +111,7 @@ async fn server_returns_request_timeout_for_slow_headers() {
     let (server, _) = accept_connection(&listener)
         .await
         .expect("server should accept client");
+    let (_shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
     let task = tokio::spawn(handle_connection(
         server,
         root.root.clone(),
@@ -118,6 +119,7 @@ async fn server_returns_request_timeout_for_slow_headers() {
         Duration::from_secs(1),
         None,
         std::sync::Arc::new(Metrics::new()),
+        shutdown_rx,
     ));
     client
         .write_all(b"GET / HTTP/1.1\r\nHost:")

@@ -1,10 +1,128 @@
-use std::{sync::Arc, time::Duration};
+use std::{
+    fs,
+    sync::Arc,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
 
-use tokio::{net::TcpStream, sync::Semaphore, time::timeout};
+use tokio::{
+    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt},
+    net::TcpStream,
+    sync::{Semaphore, watch},
+    time::timeout,
+};
 
 use crate::{
-    accept_connection, accept_limited, bind_listener, spawn_connection, tests::empty_root,
+    accept_connection, accept_limited, bind_listener, handle_connection, spawn_connection,
+    tests::empty_root,
 };
+
+// TEST:(Integration): Shutdown closes idle persistent connections.
+#[tokio::test]
+async fn shutdown_stops_idle_keep_alive_connection() {
+    let root = empty_root();
+    let listener = bind_listener(0).await.expect("listener should bind");
+    let port = listener.local_addr().expect("listener address").port();
+    let mut client = TcpStream::connect(("127.0.0.1", port))
+        .await
+        .expect("client should connect");
+    let (server, _) = accept_connection(&listener)
+        .await
+        .expect("server should accept client");
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let task = tokio::spawn(handle_connection(
+        server,
+        root.root.clone(),
+        Duration::from_secs(5),
+        Duration::from_secs(5),
+        None,
+        Arc::new(crate::metrics::Metrics::new()),
+        shutdown_rx,
+    ));
+
+    client
+        .write_all(b"HEAD /missing HTTP/1.1\r\nHost: local\r\n\r\n")
+        .await
+        .expect("request should send");
+    let mut response = vec![0; b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n".len()];
+    client
+        .read_exact(&mut response)
+        .await
+        .expect("first response should arrive");
+    shutdown_tx
+        .send(true)
+        .expect("shutdown receiver should exist");
+
+    timeout(Duration::from_millis(100), task)
+        .await
+        .expect("idle connection should stop promptly")
+        .expect("connection task should not panic")
+        .expect("connection should drain cleanly");
+}
+
+// TEST:(Integration): Shutdown drains an active artifact response.
+#[tokio::test]
+async fn shutdown_waits_for_active_artifact_download() {
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let path = std::env::temp_dir().join(format!("artifact-drain-{}-{stamp}", std::process::id()));
+    fs::create_dir(&path).unwrap();
+    let expected = vec![b'u'; 1_500];
+    fs::write(path.join("update.bin"), &expected).unwrap();
+    let root = Arc::new(crate::artifact::ArtifactRoot::open(&path).unwrap());
+    let listener = bind_listener(0).await.expect("listener should bind");
+    let port = listener.local_addr().expect("listener address").port();
+    let mut client = TcpStream::connect(("127.0.0.1", port))
+        .await
+        .expect("client should connect");
+    let (server, _) = accept_connection(&listener)
+        .await
+        .expect("server should accept client");
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let task = tokio::spawn(crate::handle_connection(
+        server,
+        root,
+        Duration::from_secs(5),
+        Duration::from_secs(5),
+        Some(1_000),
+        Arc::new(crate::metrics::Metrics::new()),
+        shutdown_rx,
+    ));
+
+    client
+        .write_all(b"GET /update.bin HTTP/1.1\r\nHost: local\r\n\r\n")
+        .await
+        .expect("request should send");
+    let mut reader = tokio::io::BufReader::new(client);
+    let mut header = Vec::new();
+    loop {
+        let mut line = Vec::new();
+        reader
+            .read_until(b'\n', &mut line)
+            .await
+            .expect("response header should arrive");
+        header.extend_from_slice(&line);
+        if line == b"\r\n" {
+            break;
+        }
+    }
+    shutdown_tx
+        .send(true)
+        .expect("shutdown receiver should exist");
+    let mut body = Vec::new();
+    reader
+        .read_to_end(&mut body)
+        .await
+        .expect("active body should drain");
+    task.await
+        .expect("connection task should finish")
+        .expect("download should complete");
+    fs::remove_dir_all(path).unwrap();
+
+    assert!(header.starts_with(b"HTTP/1.1 200 OK\r\n"));
+    assert_eq!(body, expected);
+}
 
 // TEST:(Integration): Accepts a real local TCP connection.
 #[tokio::test]
