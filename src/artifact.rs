@@ -2,8 +2,11 @@ use std::{fs::File, io, path::Path};
 
 use rustix::fs::{Mode, OFlags, ResolveFlags, open, openat2};
 
+use crate::checksum::ChecksumCache;
+
 pub struct ArtifactRoot {
     directory: File,
+    checksums: ChecksumCache,
 }
 
 impl ArtifactRoot {
@@ -15,7 +18,14 @@ impl ArtifactRoot {
         )
         .map_err(|error| io::Error::from_raw_os_error(error.raw_os_error()))?;
         let directory = File::from(fd);
-        Ok(Self { directory })
+        Ok(Self {
+            directory,
+            checksums: ChecksumCache::new(),
+        })
+    }
+
+    pub(crate) async fn sha256(&self, file: &File) -> io::Result<[u8; 32]> {
+        self.checksums.sha256(file).await
     }
 
     #[allow(dead_code, reason = "used by file streaming in Stage 07")]

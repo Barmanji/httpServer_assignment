@@ -5,6 +5,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::task::JoinHandle;
 
 mod artifact;
+mod checksum;
 mod http;
 mod range;
 mod streaming;
@@ -12,6 +13,7 @@ mod streaming;
 mod tests;
 
 use artifact::ArtifactRoot;
+use checksum::repr_digest;
 use http::{
     RequestReader, Status, multipart_content_length, new_multipart_boundary, write_empty_response,
     write_file_headers, write_multipart_headers, write_range_headers, write_unsatisfiable_range,
@@ -87,11 +89,13 @@ async fn handle_connection(mut stream: TcpStream, root: Arc<ArtifactRoot>) -> io
                                             .await?;
                                     }
                                     [ByteRange::Closed { start, end }] => {
+                                        let digest = repr_digest(&root.sha256(&file).await?);
                                         write_range_headers(
                                             &mut stream,
                                             *start,
                                             *end,
                                             length,
+                                            &digest,
                                             close,
                                         )
                                         .await?;
@@ -104,6 +108,7 @@ async fn handle_connection(mut stream: TcpStream, root: Arc<ArtifactRoot>) -> io
                                         .await?;
                                     }
                                     _ => {
+                                        let digest = repr_digest(&root.sha256(&file).await?);
                                         let boundary = new_multipart_boundary()?;
                                         let body_length =
                                             multipart_content_length(&resolved, length, &boundary)?;
@@ -111,6 +116,7 @@ async fn handle_connection(mut stream: TcpStream, root: Arc<ArtifactRoot>) -> io
                                             &mut stream,
                                             &boundary,
                                             body_length,
+                                            &digest,
                                             close,
                                         )
                                         .await?;
@@ -125,7 +131,8 @@ async fn handle_connection(mut stream: TcpStream, root: Arc<ArtifactRoot>) -> io
                                     }
                                 }
                             } else {
-                                write_file_headers(&mut stream, length, close).await?;
+                                let digest = repr_digest(&root.sha256(&file).await?);
+                                write_file_headers(&mut stream, length, &digest, close).await?;
                                 if request.method == "GET" {
                                     stream_file(file, &mut stream, length).await?;
                                 }

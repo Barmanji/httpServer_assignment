@@ -31,6 +31,7 @@ impl Drop for EmptyRoot {
 
 mod artifact;
 mod artifact_http;
+mod checksum;
 mod config;
 mod connection;
 mod http;

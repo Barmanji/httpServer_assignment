@@ -67,7 +67,7 @@ async fn get_returns_a_closed_byte_range() {
 
     assert_eq!(
         response,
-        b"HTTP/1.1 206 Partial Content\r\nContent-Length: 4\r\nContent-Range: bytes 2-5/10\r\nContent-Type: application/octet-stream\r\nAccept-Ranges: bytes\r\nConnection: close\r\n\r\n2345"
+        b"HTTP/1.1 206 Partial Content\r\nContent-Length: 4\r\nContent-Range: bytes 2-5/10\r\nContent-Type: application/octet-stream\r\nAccept-Ranges: bytes\r\nRepr-Digest: sha-256=:hNiYd/DUBB77a/kaFvAkjy/Vc+avBcGflr7bn4gveII=:\r\nConnection: close\r\n\r\n2345"
     );
 }
 
@@ -97,7 +97,7 @@ async fn get_returns_open_ended_range() {
 
     assert_eq!(
         response,
-        b"HTTP/1.1 206 Partial Content\r\nContent-Length: 5\r\nContent-Range: bytes 5-9/10\r\nContent-Type: application/octet-stream\r\nAccept-Ranges: bytes\r\nConnection: close\r\n\r\n56789"
+        b"HTTP/1.1 206 Partial Content\r\nContent-Length: 5\r\nContent-Range: bytes 5-9/10\r\nContent-Type: application/octet-stream\r\nAccept-Ranges: bytes\r\nRepr-Digest: sha-256=:hNiYd/DUBB77a/kaFvAkjy/Vc+avBcGflr7bn4gveII=:\r\nConnection: close\r\n\r\n56789"
     );
 }
 
@@ -112,7 +112,7 @@ async fn get_returns_suffix_range() {
 
     assert_eq!(
         response,
-        b"HTTP/1.1 206 Partial Content\r\nContent-Length: 3\r\nContent-Range: bytes 7-9/10\r\nContent-Type: application/octet-stream\r\nAccept-Ranges: bytes\r\nConnection: close\r\n\r\n789"
+        b"HTTP/1.1 206 Partial Content\r\nContent-Length: 3\r\nContent-Range: bytes 7-9/10\r\nContent-Type: application/octet-stream\r\nAccept-Ranges: bytes\r\nRepr-Digest: sha-256=:hNiYd/DUBB77a/kaFvAkjy/Vc+avBcGflr7bn4gveII=:\r\nConnection: close\r\n\r\n789"
     );
 }
 
@@ -142,7 +142,7 @@ async fn get_clamps_closed_range_end_to_file_size() {
 
     assert_eq!(
         response,
-        b"HTTP/1.1 206 Partial Content\r\nContent-Length: 2\r\nContent-Range: bytes 8-9/10\r\nContent-Type: application/octet-stream\r\nAccept-Ranges: bytes\r\nConnection: close\r\n\r\n89"
+        b"HTTP/1.1 206 Partial Content\r\nContent-Length: 2\r\nContent-Range: bytes 8-9/10\r\nContent-Type: application/octet-stream\r\nAccept-Ranges: bytes\r\nRepr-Digest: sha-256=:hNiYd/DUBB77a/kaFvAkjy/Vc+avBcGflr7bn4gveII=:\r\nConnection: close\r\n\r\n89"
     );
 }
 
@@ -179,7 +179,7 @@ async fn get_ignores_unsatisfiable_member_when_another_matches() {
 
     assert_eq!(
         response,
-        b"HTTP/1.1 206 Partial Content\r\nContent-Length: 3\r\nContent-Range: bytes 2-4/10\r\nContent-Type: application/octet-stream\r\nAccept-Ranges: bytes\r\nConnection: close\r\n\r\n234"
+        b"HTTP/1.1 206 Partial Content\r\nContent-Length: 3\r\nContent-Range: bytes 2-4/10\r\nContent-Type: application/octet-stream\r\nAccept-Ranges: bytes\r\nRepr-Digest: sha-256=:hNiYd/DUBB77a/kaFvAkjy/Vc+avBcGflr7bn4gveII=:\r\nConnection: close\r\n\r\n234"
     );
 }
 
@@ -194,7 +194,23 @@ async fn get_returns_artifact_bytes_and_headers() {
 
     assert_eq!(
         response,
-        b"HTTP/1.1 200 OK\r\nContent-Length: 12\r\nContent-Type: application/octet-stream\r\nAccept-Ranges: bytes\r\nConnection: close\r\n\r\nrobot update"
+        b"HTTP/1.1 200 OK\r\nContent-Length: 12\r\nContent-Type: application/octet-stream\r\nAccept-Ranges: bytes\r\nRepr-Digest: sha-256=:owlCsVrAle8q/8hsEmFbzHxPV1ytQ/ewNraP0tcwF7U=:\r\nConnection: close\r\n\r\nrobot update"
+    );
+}
+
+// TEST:(Integration): Full representation digest accompanies download.
+#[tokio::test]
+async fn get_includes_standard_representation_digest() {
+    let fixture = Fixture::new();
+    fs::write(fixture.0.join("update.bin"), b"robot update").unwrap();
+    let root = Arc::new(ArtifactRoot::open(&fixture.0).unwrap());
+
+    let response = request(root, "GET").await;
+    let response_text = String::from_utf8(response).unwrap();
+
+    assert!(
+        response_text
+            .contains("Repr-Digest: sha-256=:owlCsVrAle8q/8hsEmFbzHxPV1ytQ/ewNraP0tcwF7U=:\r\n")
     );
 }
 
@@ -209,6 +225,6 @@ async fn head_returns_headers_without_body() {
 
     assert_eq!(
         response,
-        b"HTTP/1.1 200 OK\r\nContent-Length: 12\r\nContent-Type: application/octet-stream\r\nAccept-Ranges: bytes\r\nConnection: close\r\n\r\n"
+        b"HTTP/1.1 200 OK\r\nContent-Length: 12\r\nContent-Type: application/octet-stream\r\nAccept-Ranges: bytes\r\nRepr-Digest: sha-256=:owlCsVrAle8q/8hsEmFbzHxPV1ytQ/ewNraP0tcwF7U=:\r\nConnection: close\r\n\r\n"
     );
 }

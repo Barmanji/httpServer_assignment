@@ -42,11 +42,12 @@ pub(crate) enum Status {
 pub(crate) async fn write_file_headers(
     stream: &mut TcpStream,
     length: u64,
+    digest: &str,
     close: bool,
 ) -> io::Result<()> {
     let connection = if close { "Connection: close\r\n" } else { "" };
     let head = format!(
-        "HTTP/1.1 200 OK\r\nContent-Length: {length}\r\nContent-Type: application/octet-stream\r\nAccept-Ranges: bytes\r\n{connection}\r\n"
+        "HTTP/1.1 200 OK\r\nContent-Length: {length}\r\nContent-Type: application/octet-stream\r\nAccept-Ranges: bytes\r\nRepr-Digest: {digest}\r\n{connection}\r\n"
     );
     stream.write_all(head.as_bytes()).await
 }
@@ -56,12 +57,13 @@ pub(crate) async fn write_range_headers(
     start: u64,
     end: u64,
     total: u64,
+    digest: &str,
     close: bool,
 ) -> io::Result<()> {
     let length = end - start + 1;
     let connection = if close { "Connection: close\r\n" } else { "" };
     let head = format!(
-        "HTTP/1.1 206 Partial Content\r\nContent-Length: {length}\r\nContent-Range: bytes {start}-{end}/{total}\r\nContent-Type: application/octet-stream\r\nAccept-Ranges: bytes\r\n{connection}\r\n"
+        "HTTP/1.1 206 Partial Content\r\nContent-Length: {length}\r\nContent-Range: bytes {start}-{end}/{total}\r\nContent-Type: application/octet-stream\r\nAccept-Ranges: bytes\r\nRepr-Digest: {digest}\r\n{connection}\r\n"
     );
     stream.write_all(head.as_bytes()).await
 }
@@ -124,11 +126,12 @@ pub(crate) async fn write_multipart_headers(
     stream: &mut TcpStream,
     boundary: &str,
     length: u64,
+    digest: &str,
     close: bool,
 ) -> io::Result<()> {
     let connection = if close { "Connection: close\r\n" } else { "" };
     let head = format!(
-        "HTTP/1.1 206 Partial Content\r\nContent-Length: {length}\r\nContent-Type: multipart/byteranges; boundary={boundary}\r\nAccept-Ranges: bytes\r\n{connection}\r\n"
+        "HTTP/1.1 206 Partial Content\r\nContent-Length: {length}\r\nContent-Type: multipart/byteranges; boundary={boundary}\r\nAccept-Ranges: bytes\r\nRepr-Digest: {digest}\r\n{connection}\r\n"
     );
     stream.write_all(head.as_bytes()).await
 }
