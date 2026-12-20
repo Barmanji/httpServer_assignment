@@ -1,6 +1,7 @@
-use std::{fs, path::PathBuf};
+use std::{fs, io, net::SocketAddr, path::PathBuf};
 
 use clap::Parser;
+use tokio::net::{TcpListener, TcpStream};
 
 #[derive(Debug, Parser)]
 #[command(version, about = "Serve immutable software artifacts over HTTP")]
@@ -28,24 +29,35 @@ fn validate_root(root: &std::path::Path) -> Result<(), String> {
     Ok(())
 }
 
-fn main() -> Result<(), Box<dyn std::error::Error>> {
+async fn bind_listener(port: u16) -> io::Result<TcpListener> {
+    TcpListener::bind(("0.0.0.0", port)).await
+}
+
+async fn accept_connection(listener: &TcpListener) -> io::Result<(TcpStream, SocketAddr)> {
+    listener.accept().await
+}
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cli = Cli::parse();
     validate_root(&cli.root)?;
 
-    println!(
-        "Configuration valid: root={}, port={}",
-        cli.root.display(),
-        cli.port
-    );
-    Ok(())
+    let listener = bind_listener(cli.port).await?;
+    println!("Listening on {}", listener.local_addr()?);
+
+    loop {
+        let (_stream, peer) = accept_connection(&listener).await?;
+        println!("Accepted TCP connection from {peer}");
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
 
-    use super::{Cli, validate_root};
+    use super::{Cli, accept_connection, bind_listener, validate_root};
     use clap::Parser;
+    use tokio::net::TcpStream;
 
     #[test]
     fn parses_root_and_port_from_command_line() {
@@ -67,5 +79,24 @@ mod tests {
         let error = validate_root(&missing).expect_err("missing root should be rejected");
 
         assert!(error.to_string().contains("artifact root"));
+    }
+
+    #[tokio::test]
+    async fn listener_accepts_a_local_tcp_connection() {
+        let listener = bind_listener(0).await.expect("listener should bind");
+        let port = listener
+            .local_addr()
+            .expect("bound listener should have a local address")
+            .port();
+        let client = TcpStream::connect(("127.0.0.1", port))
+            .await
+            .expect("client should connect");
+
+        let (_server_stream, peer) = accept_connection(&listener)
+            .await
+            .expect("server should accept the connection");
+
+        assert_eq!(peer.ip().to_string(), "127.0.0.1");
+        drop(client);
     }
 }
