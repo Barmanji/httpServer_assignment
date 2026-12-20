@@ -13,11 +13,11 @@ mod tests;
 
 use artifact::ArtifactRoot;
 use http::{
-    RequestReader, Status, write_empty_response, write_file_headers, write_range_headers,
-    write_unsatisfiable_range,
+    RequestReader, Status, multipart_content_length, new_multipart_boundary, write_empty_response,
+    write_file_headers, write_multipart_headers, write_range_headers, write_unsatisfiable_range,
 };
-use range::{ByteRange, parse_range, resolve_range};
-use streaming::{stream_file, stream_file_range};
+use range::{ByteRange, parse_ranges, resolve_range};
+use streaming::{stream_file, stream_file_range, stream_multipart_ranges};
 
 #[derive(Debug, Parser)]
 #[command(version, about = "Serve immutable software artifacts over HTTP")]
@@ -72,20 +72,57 @@ async fn handle_connection(mut stream: TcpStream, root: Arc<ArtifactRoot>) -> io
                         Ok(file) => {
                             let length = file.metadata()?.len();
                             let byte_range = if request.method == "GET" {
-                                request.header("Range").and_then(parse_range)
+                                request.header("Range").and_then(parse_ranges)
                             } else {
                                 None
                             };
-                            if let Some(byte_range) = byte_range {
-                                if let Some(ByteRange::Closed { start, end }) =
-                                    resolve_range(byte_range, length)
-                                {
-                                    write_range_headers(&mut stream, start, end, length, close)
+                            if let Some(byte_ranges) = byte_range {
+                                let resolved: Vec<_> = byte_ranges
+                                    .into_iter()
+                                    .filter_map(|range| resolve_range(range, length))
+                                    .collect();
+                                match resolved.as_slice() {
+                                    [] => {
+                                        write_unsatisfiable_range(&mut stream, length, close)
+                                            .await?;
+                                    }
+                                    [ByteRange::Closed { start, end }] => {
+                                        write_range_headers(
+                                            &mut stream,
+                                            *start,
+                                            *end,
+                                            length,
+                                            close,
+                                        )
                                         .await?;
-                                    stream_file_range(file, &mut stream, start, end - start + 1)
+                                        stream_file_range(
+                                            file,
+                                            &mut stream,
+                                            *start,
+                                            end - start + 1,
+                                        )
                                         .await?;
-                                } else {
-                                    write_unsatisfiable_range(&mut stream, length, close).await?;
+                                    }
+                                    _ => {
+                                        let boundary = new_multipart_boundary()?;
+                                        let body_length =
+                                            multipart_content_length(&resolved, length, &boundary)?;
+                                        write_multipart_headers(
+                                            &mut stream,
+                                            &boundary,
+                                            body_length,
+                                            close,
+                                        )
+                                        .await?;
+                                        stream_multipart_ranges(
+                                            file,
+                                            &mut stream,
+                                            &resolved,
+                                            length,
+                                            &boundary,
+                                        )
+                                        .await?;
+                                    }
                                 }
                             } else {
                                 write_file_headers(&mut stream, length, close).await?;

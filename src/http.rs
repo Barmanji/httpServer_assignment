@@ -3,6 +3,8 @@ use std::io;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
+use crate::range::ByteRange;
+
 const MAX_HEADER_BYTES: usize = 8 * 1024;
 const MAX_HEADERS: usize = 64;
 
@@ -72,6 +74,74 @@ pub(crate) async fn write_unsatisfiable_range(
     let connection = if close { "Connection: close\r\n" } else { "" };
     let head = format!(
         "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Length: 0\r\nContent-Range: bytes */{total}\r\n{connection}\r\n"
+    );
+    stream.write_all(head.as_bytes()).await
+}
+
+pub(crate) fn new_multipart_boundary() -> io::Result<String> {
+    let mut random = [0u8; 16];
+    rustix::rand::getrandom(&mut random, rustix::rand::GetRandomFlags::empty())
+        .map_err(|error| io::Error::from_raw_os_error(error.raw_os_error()))?;
+    let mut boundary = String::with_capacity(32);
+    for byte in random {
+        use std::fmt::Write as _;
+        write!(&mut boundary, "{byte:02x}").map_err(io::Error::other)?;
+    }
+    Ok(boundary)
+}
+
+pub(crate) fn multipart_content_length(
+    ranges: &[ByteRange],
+    total: u64,
+    boundary: &str,
+) -> io::Result<u64> {
+    let mut length = 0u64;
+    for range in ranges {
+        let ByteRange::Closed { start, end } = range else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "unresolved multipart range",
+            ));
+        };
+        let part_header = format!(
+            "--{boundary}\r\nContent-Type: application/octet-stream\r\nContent-Range: bytes {start}-{end}/{total}\r\n\r\n"
+        );
+        let part_length = end - start + 1;
+        length = length
+            .checked_add(part_header.len() as u64)
+            .and_then(|value| value.checked_add(part_length))
+            .and_then(|value| value.checked_add(2))
+            .ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidData, "multipart body length overflow")
+            })?;
+    }
+    length
+        .checked_add(format!("--{boundary}--\r\n").len() as u64)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "multipart body length overflow"))
+}
+
+pub(crate) async fn write_multipart_headers(
+    stream: &mut TcpStream,
+    boundary: &str,
+    length: u64,
+    close: bool,
+) -> io::Result<()> {
+    let connection = if close { "Connection: close\r\n" } else { "" };
+    let head = format!(
+        "HTTP/1.1 206 Partial Content\r\nContent-Length: {length}\r\nContent-Type: multipart/byteranges; boundary={boundary}\r\nAccept-Ranges: bytes\r\n{connection}\r\n"
+    );
+    stream.write_all(head.as_bytes()).await
+}
+
+pub(crate) async fn write_multipart_part_headers(
+    stream: &mut TcpStream,
+    boundary: &str,
+    start: u64,
+    end: u64,
+    total: u64,
+) -> io::Result<()> {
+    let head = format!(
+        "--{boundary}\r\nContent-Type: application/octet-stream\r\nContent-Range: bytes {start}-{end}/{total}\r\n\r\n"
     );
     stream.write_all(head.as_bytes()).await
 }

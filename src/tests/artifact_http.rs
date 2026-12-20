@@ -146,6 +146,43 @@ async fn get_clamps_closed_range_end_to_file_size() {
     );
 }
 
+// TEST:(Integration): Multiple byte ranges stream as multipart content.
+#[tokio::test]
+async fn get_returns_multipart_ranges() {
+    let fixture = Fixture::new();
+    fs::write(fixture.0.join("update.bin"), b"0123456789").unwrap();
+    let root = Arc::new(ArtifactRoot::open(&fixture.0).unwrap());
+
+    let response = request_with_range(root, "GET", Some("bytes=0-1,5-7")).await;
+    let response_text = String::from_utf8(response.clone()).unwrap();
+    let content_type = response_text
+        .lines()
+        .find(|line| line.starts_with("Content-Type: multipart/byteranges; boundary="))
+        .expect("multipart Content-Type should provide a boundary");
+    let boundary = content_type.split("boundary=").nth(1).unwrap();
+    let body = format!(
+        "--{boundary}\r\nContent-Type: application/octet-stream\r\nContent-Range: bytes 0-1/10\r\n\r\n01\r\n--{boundary}\r\nContent-Type: application/octet-stream\r\nContent-Range: bytes 5-7/10\r\n\r\n567\r\n--{boundary}--\r\n"
+    );
+    assert!(response_text.starts_with("HTTP/1.1 206 Partial Content\r\n"));
+    assert!(response_text.contains(&format!("Content-Length: {}\r\n", body.len())));
+    assert!(response.ends_with(body.as_bytes()));
+}
+
+// TEST:(Integration): Partially satisfiable sets preserve valid ranges.
+#[tokio::test]
+async fn get_ignores_unsatisfiable_member_when_another_matches() {
+    let fixture = Fixture::new();
+    fs::write(fixture.0.join("update.bin"), b"0123456789").unwrap();
+    let root = Arc::new(ArtifactRoot::open(&fixture.0).unwrap());
+
+    let response = request_with_range(root, "GET", Some("bytes=20-30,2-4")).await;
+
+    assert_eq!(
+        response,
+        b"HTTP/1.1 206 Partial Content\r\nContent-Length: 3\r\nContent-Range: bytes 2-4/10\r\nContent-Type: application/octet-stream\r\nAccept-Ranges: bytes\r\nConnection: close\r\n\r\n234"
+    );
+}
+
 // TEST:(Integration): GET returns file bytes and download headers.
 #[tokio::test]
 async fn get_returns_artifact_bytes_and_headers() {

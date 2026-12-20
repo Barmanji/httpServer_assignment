@@ -5,7 +5,9 @@ pub(crate) enum ByteRange {
     Suffix { length: u64 },
 }
 
-pub(crate) fn parse_range(header: &[u8]) -> Option<ByteRange> {
+const MAX_RANGES: usize = 8;
+
+pub(crate) fn parse_ranges(header: &[u8]) -> Option<Vec<ByteRange>> {
     let header = header.trim_ascii();
     if !header
         .get(..6)
@@ -13,10 +15,16 @@ pub(crate) fn parse_range(header: &[u8]) -> Option<ByteRange> {
     {
         return None;
     }
-    let range = header.get(6..)?;
-    if range.contains(&b',') {
+    let range_set = header.get(6..)?;
+    let members: Vec<&[u8]> = range_set.split(|byte| *byte == b',').collect();
+    if members.is_empty() || members.len() > MAX_RANGES {
         return None;
     }
+    members.into_iter().map(parse_range_member).collect()
+}
+
+fn parse_range_member(member: &[u8]) -> Option<ByteRange> {
+    let range = member.trim_ascii();
     let separator = range.iter().position(|byte| *byte == b'-')?;
     let (start, end_with_separator) = range.split_at(separator);
     let end = &end_with_separator[1..];

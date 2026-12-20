@@ -6,6 +6,8 @@ use tokio::{
     net::TcpStream,
 };
 
+use crate::{http::write_multipart_part_headers, range::ByteRange};
+
 const STREAM_BUFFER_BYTES: usize = 16 * 1024;
 
 #[allow(
@@ -46,4 +48,27 @@ pub(crate) async fn stream_file_range(
     }
 
     Ok(())
+}
+
+pub(crate) async fn stream_multipart_ranges(
+    file: std::fs::File,
+    output: &mut TcpStream,
+    ranges: &[ByteRange],
+    total: u64,
+    boundary: &str,
+) -> io::Result<()> {
+    for range in ranges {
+        let ByteRange::Closed { start, end } = range else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "multipart range was not resolved",
+            ));
+        };
+        write_multipart_part_headers(output, boundary, *start, *end, total).await?;
+        stream_file_range(file.try_clone()?, output, *start, end - start + 1).await?;
+        output.write_all(b"\r\n").await?;
+    }
+    output
+        .write_all(format!("--{boundary}--\r\n").as_bytes())
+        .await
 }
