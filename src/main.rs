@@ -1,13 +1,15 @@
-use std::{fs, io, net::SocketAddr, path::PathBuf};
+use std::{io, net::SocketAddr, path::PathBuf};
 
 use clap::Parser;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::task::JoinHandle;
 
+mod artifact;
 mod http;
 #[cfg(test)]
 mod tests;
 
+use artifact::ArtifactRoot;
 use http::{RequestReader, Status, write_empty_response};
 
 #[derive(Debug, Parser)]
@@ -23,17 +25,9 @@ struct Cli {
 }
 
 fn validate_root(root: &std::path::Path) -> Result<(), String> {
-    let metadata = fs::metadata(root)
-        .map_err(|error| format!("cannot access artifact root {}: {error}", root.display()))?;
-
-    if !metadata.is_dir() {
-        return Err(format!(
-            "artifact root {} is not a directory",
-            root.display()
-        ));
-    }
-
-    Ok(())
+    ArtifactRoot::open(root)
+        .map(|_| ())
+        .map_err(|error| format!("cannot access artifact root {}: {error}", root.display()))
 }
 
 async fn bind_listener(port: u16) -> io::Result<TcpListener> {
