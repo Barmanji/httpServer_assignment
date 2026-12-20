@@ -16,7 +16,7 @@ use http::{
     RequestReader, Status, write_empty_response, write_file_headers, write_range_headers,
     write_unsatisfiable_range,
 };
-use range::{parse_closed_range, satisfiable_range};
+use range::{ByteRange, parse_range, resolve_range};
 use streaming::{stream_file, stream_file_range};
 
 #[derive(Debug, Parser)]
@@ -72,27 +72,18 @@ async fn handle_connection(mut stream: TcpStream, root: Arc<ArtifactRoot>) -> io
                         Ok(file) => {
                             let length = file.metadata()?.len();
                             let byte_range = if request.method == "GET" {
-                                request.header("Range").and_then(parse_closed_range)
+                                request.header("Range").and_then(parse_range)
                             } else {
                                 None
                             };
                             if let Some(byte_range) = byte_range {
-                                if let Some(selected) = satisfiable_range(byte_range, length) {
-                                    write_range_headers(
-                                        &mut stream,
-                                        selected.start,
-                                        selected.end,
-                                        length,
-                                        close,
-                                    )
-                                    .await?;
-                                    stream_file_range(
-                                        file,
-                                        &mut stream,
-                                        selected.start,
-                                        selected.end - selected.start + 1,
-                                    )
-                                    .await?;
+                                if let Some(ByteRange::Closed { start, end }) =
+                                    resolve_range(byte_range, length)
+                                {
+                                    write_range_headers(&mut stream, start, end, length, close)
+                                        .await?;
+                                    stream_file_range(file, &mut stream, start, end - start + 1)
+                                        .await?;
                                 } else {
                                     write_unsatisfiable_range(&mut stream, length, close).await?;
                                 }

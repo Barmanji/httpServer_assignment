@@ -86,6 +86,66 @@ async fn get_returns_416_for_out_of_bounds_range() {
     );
 }
 
+// TEST:(Integration): Open-ended range returns remaining artifact bytes.
+#[tokio::test]
+async fn get_returns_open_ended_range() {
+    let fixture = Fixture::new();
+    fs::write(fixture.0.join("update.bin"), b"0123456789").unwrap();
+    let root = Arc::new(ArtifactRoot::open(&fixture.0).unwrap());
+
+    let response = request_with_range(root, "GET", Some("bytes=5-")).await;
+
+    assert_eq!(
+        response,
+        b"HTTP/1.1 206 Partial Content\r\nContent-Length: 5\r\nContent-Range: bytes 5-9/10\r\nContent-Type: application/octet-stream\r\nAccept-Ranges: bytes\r\nConnection: close\r\n\r\n56789"
+    );
+}
+
+// TEST:(Integration): Suffix range returns final artifact bytes.
+#[tokio::test]
+async fn get_returns_suffix_range() {
+    let fixture = Fixture::new();
+    fs::write(fixture.0.join("update.bin"), b"0123456789").unwrap();
+    let root = Arc::new(ArtifactRoot::open(&fixture.0).unwrap());
+
+    let response = request_with_range(root, "GET", Some("bytes=-3")).await;
+
+    assert_eq!(
+        response,
+        b"HTTP/1.1 206 Partial Content\r\nContent-Length: 3\r\nContent-Range: bytes 7-9/10\r\nContent-Type: application/octet-stream\r\nAccept-Ranges: bytes\r\nConnection: close\r\n\r\n789"
+    );
+}
+
+// TEST:(Integration): Empty artifact rejects byte ranges cleanly.
+#[tokio::test]
+async fn empty_artifact_returns_unsatisfied_range() {
+    let fixture = Fixture::new();
+    fs::write(fixture.0.join("update.bin"), b"").unwrap();
+    let root = Arc::new(ArtifactRoot::open(&fixture.0).unwrap());
+
+    let response = request_with_range(root, "GET", Some("bytes=0-")).await;
+
+    assert_eq!(
+        response,
+        b"HTTP/1.1 416 Range Not Satisfiable\r\nContent-Length: 0\r\nContent-Range: bytes */0\r\nConnection: close\r\n\r\n"
+    );
+}
+
+// TEST:(Integration): End beyond EOF clamps to final byte.
+#[tokio::test]
+async fn get_clamps_closed_range_end_to_file_size() {
+    let fixture = Fixture::new();
+    fs::write(fixture.0.join("update.bin"), b"0123456789").unwrap();
+    let root = Arc::new(ArtifactRoot::open(&fixture.0).unwrap());
+
+    let response = request_with_range(root, "GET", Some("bytes=8-50")).await;
+
+    assert_eq!(
+        response,
+        b"HTTP/1.1 206 Partial Content\r\nContent-Length: 2\r\nContent-Range: bytes 8-9/10\r\nContent-Type: application/octet-stream\r\nAccept-Ranges: bytes\r\nConnection: close\r\n\r\n89"
+    );
+}
+
 // TEST:(Integration): GET returns file bytes and download headers.
 #[tokio::test]
 async fn get_returns_artifact_bytes_and_headers() {
