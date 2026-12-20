@@ -1,4 +1,12 @@
-use std::{io, net::SocketAddr, path::PathBuf, sync::Arc, time::Duration};
+#[cfg(test)]
+use std::net::Ipv4Addr;
+use std::{
+    io,
+    net::{IpAddr, SocketAddr},
+    path::PathBuf,
+    sync::Arc,
+    time::Duration,
+};
 
 use clap::Parser;
 use tokio::net::{TcpListener, TcpStream};
@@ -39,6 +47,10 @@ struct Cli {
     #[arg(long, default_value_t = 8080)]
     port: u16,
 
+    /// IP address to listen on; use 127.0.0.1 behind a local reverse proxy.
+    #[arg(long, default_value = "0.0.0.0")]
+    bind: IpAddr,
+
     /// Maximum accepted connections, including slow downloads.
     #[arg(long, default_value_t = 1000)]
     max_connections: usize,
@@ -77,8 +89,13 @@ fn validate_limits(cli: &Cli) -> io::Result<()> {
     Ok(())
 }
 
+async fn bind_listener_on(address: IpAddr, port: u16) -> io::Result<TcpListener> {
+    TcpListener::bind((address, port)).await
+}
+
+#[cfg(test)]
 async fn bind_listener(port: u16) -> io::Result<TcpListener> {
-    TcpListener::bind(("0.0.0.0", port)).await
+    bind_listener_on(IpAddr::V4(Ipv4Addr::UNSPECIFIED), port).await
 }
 
 #[cfg(test)]
@@ -396,7 +413,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     validate_root(&cli.root)?;
     validate_limits(&cli)?;
 
-    let listener = bind_listener(cli.port).await?;
+    let listener = bind_listener_on(cli.bind, cli.port).await?;
     let root = Arc::new(ArtifactRoot::open(&cli.root)?);
     let slots = Arc::new(Semaphore::new(cli.max_connections));
     let metrics = Arc::new(Metrics::new());

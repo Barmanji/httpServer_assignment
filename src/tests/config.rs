@@ -1,8 +1,11 @@
-use std::path::PathBuf;
+use std::{
+    net::{IpAddr, Ipv4Addr},
+    path::PathBuf,
+};
 
 use clap::Parser;
 
-use crate::{Cli, validate_limits, validate_root};
+use crate::{Cli, bind_listener_on, validate_limits, validate_root};
 
 // TEST:(unit): Parses explicit CLI root and port.
 #[test]
@@ -12,6 +15,27 @@ fn parses_root_and_port_from_command_line() {
 
     assert_eq!(cli.root, PathBuf::from("./artifacts"));
     assert_eq!(cli.port, 8080);
+}
+
+// TEST:(Integration): Configured loopback bind excludes public interfaces.
+#[tokio::test]
+async fn binds_to_configured_loopback_address() {
+    let cli = Cli::try_parse_from([
+        "artifact-server",
+        "--root",
+        "./artifacts",
+        "--bind",
+        "127.0.0.1",
+        "--port",
+        "0",
+    ])
+    .expect("loopback bind address should parse");
+
+    assert_eq!(cli.bind, IpAddr::V4(Ipv4Addr::LOCALHOST));
+    let listener = bind_listener_on(cli.bind, cli.port)
+        .await
+        .expect("loopback listener should bind");
+    assert_eq!(listener.local_addr().unwrap().ip(), cli.bind);
 }
 
 // TEST:(unit): Parses connection and timeout limits.
