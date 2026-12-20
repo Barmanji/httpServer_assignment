@@ -270,6 +270,13 @@ fn parse_resumable_headers(bytes: &[u8]) -> io::Result<Option<(ResponseHead, usi
         Ok(httparse::Status::Partial) => return Ok(None),
         Err(_) => return Err(invalid("malformed HTTP response headers")),
     };
+    if bytes[..end]
+        .iter()
+        .enumerate()
+        .any(|(index, byte)| *byte == b'\n' && (index == 0 || bytes[index - 1] != b'\r'))
+    {
+        return Err(invalid("HTTP response headers require CRLF line endings"));
+    }
     if parsed.version != Some(1) {
         return Err(invalid("server did not return HTTP/1.1"));
     }

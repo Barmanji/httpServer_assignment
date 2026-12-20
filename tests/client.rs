@@ -212,3 +212,21 @@ async fn rejects_wrong_digest_without_publishing() {
     assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
     assert!(!output.exists());
 }
+
+// TEST:(Integration): Rejects LF-only response framing.
+#[tokio::test]
+async fn rejects_lf_only_response_headers() {
+    let fixture = Fixture::new();
+    let output = fixture.0.join("update.bin");
+    let (etag, digest) = validators(b"hello");
+    let response =
+        format!("HTTP/1.1 200 OK\nContent-Length: 5\nETag: {etag}\nRepr-Digest: {digest}\n\nhello");
+    let (port, server) = serve_response(response.into_bytes()).await;
+
+    let error = client::download_resumable(&format!("http://127.0.0.1:{port}/update.bin"), &output)
+        .await
+        .expect_err("LF-only HTTP response must be rejected");
+    server.await.expect("mock server should finish");
+    assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+    assert!(!output.exists());
+}
