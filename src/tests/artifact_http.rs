@@ -71,6 +71,7 @@ async fn request_with_rate(
         Duration::from_secs(5),
         Duration::from_secs(5),
         rate_limit,
+        Arc::new(crate::metrics::Metrics::new()),
     ));
     client
         .write_all(

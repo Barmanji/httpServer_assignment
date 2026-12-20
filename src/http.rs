@@ -6,6 +6,7 @@ use tokio::{
     time::{Instant, timeout, timeout_at},
 };
 
+use crate::metrics::Metrics;
 use crate::range::ByteRange;
 
 const MAX_HEADER_BYTES: usize = 8 * 1024;
@@ -67,6 +68,48 @@ where
     Ok(())
 }
 
+pub(crate) async fn write_artifact_with_progress(
+    stream: &mut TcpStream,
+    bytes: &[u8],
+    progress_timeout: Duration,
+    metrics: &Metrics,
+) -> io::Result<()> {
+    let mut written = 0;
+    while written < bytes.len() {
+        let count = timeout(progress_timeout, stream.write(&bytes[written..]))
+            .await
+            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "socket write stalled"))??;
+        if count == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::WriteZero,
+                "socket closed during write",
+            ));
+        }
+        written += count;
+        metrics.add_artifact_bytes(count as u64);
+    }
+    Ok(())
+}
+
+pub(crate) async fn write_metrics_response(
+    stream: &mut TcpStream,
+    body: &str,
+    head_only: bool,
+    close: bool,
+    progress_timeout: Duration,
+) -> io::Result<()> {
+    let connection = if close { "Connection: close\r\n" } else { "" };
+    let head = format!(
+        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nContent-Type: text/plain; version=0.0.4; charset=utf-8\r\n{connection}\r\n",
+        body.len()
+    );
+    write_all_with_progress(stream, head.as_bytes(), progress_timeout).await?;
+    if !head_only {
+        write_all_with_progress(stream, body.as_bytes(), progress_timeout).await?;
+    }
+    Ok(())
+}
+
 pub(crate) async fn write_file_headers(
     stream: &mut TcpStream,
     length: u64,
@@ -74,14 +117,21 @@ pub(crate) async fn write_file_headers(
     etag: &str,
     close: bool,
     progress_timeout: Duration,
+    metrics: &Metrics,
 ) -> io::Result<()> {
     let connection = if close { "Connection: close\r\n" } else { "" };
     let head = format!(
         "HTTP/1.1 200 OK\r\nContent-Length: {length}\r\nContent-Type: application/octet-stream\r\nAccept-Ranges: bytes\r\nETag: {etag}\r\nRepr-Digest: {digest}\r\n{connection}\r\n"
     );
-    write_all_with_progress(stream, head.as_bytes(), progress_timeout).await
+    write_all_with_progress(stream, head.as_bytes(), progress_timeout).await?;
+    metrics.record_response(200);
+    Ok(())
 }
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "keeps response fields explicit at this call site"
+)]
 pub(crate) async fn write_range_headers(
     stream: &mut TcpStream,
     range: &ByteRange,
@@ -90,6 +140,7 @@ pub(crate) async fn write_range_headers(
     etag: &str,
     close: bool,
     progress_timeout: Duration,
+    metrics: &Metrics,
 ) -> io::Result<()> {
     let ByteRange::Closed { start, end } = range else {
         return Err(io::Error::new(
@@ -102,7 +153,9 @@ pub(crate) async fn write_range_headers(
     let head = format!(
         "HTTP/1.1 206 Partial Content\r\nContent-Length: {length}\r\nContent-Range: bytes {start}-{end}/{total}\r\nContent-Type: application/octet-stream\r\nAccept-Ranges: bytes\r\nETag: {etag}\r\nRepr-Digest: {digest}\r\n{connection}\r\n"
     );
-    write_all_with_progress(stream, head.as_bytes(), progress_timeout).await
+    write_all_with_progress(stream, head.as_bytes(), progress_timeout).await?;
+    metrics.record_response(206);
+    Ok(())
 }
 
 pub(crate) async fn write_unsatisfiable_range(
@@ -110,12 +163,15 @@ pub(crate) async fn write_unsatisfiable_range(
     total: u64,
     close: bool,
     progress_timeout: Duration,
+    metrics: &Metrics,
 ) -> io::Result<()> {
     let connection = if close { "Connection: close\r\n" } else { "" };
     let head = format!(
         "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Length: 0\r\nContent-Range: bytes */{total}\r\n{connection}\r\n"
     );
-    write_all_with_progress(stream, head.as_bytes(), progress_timeout).await
+    write_all_with_progress(stream, head.as_bytes(), progress_timeout).await?;
+    metrics.record_response(416);
+    Ok(())
 }
 
 pub(crate) fn new_multipart_boundary() -> io::Result<String> {
@@ -160,6 +216,10 @@ pub(crate) fn multipart_content_length(
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "multipart body length overflow"))
 }
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "keeps response fields explicit at this call site"
+)]
 pub(crate) async fn write_multipart_headers(
     stream: &mut TcpStream,
     boundary: &str,
@@ -168,12 +228,15 @@ pub(crate) async fn write_multipart_headers(
     etag: &str,
     close: bool,
     progress_timeout: Duration,
+    metrics: &Metrics,
 ) -> io::Result<()> {
     let connection = if close { "Connection: close\r\n" } else { "" };
     let head = format!(
         "HTTP/1.1 206 Partial Content\r\nContent-Length: {length}\r\nContent-Type: multipart/byteranges; boundary={boundary}\r\nAccept-Ranges: bytes\r\nETag: {etag}\r\nRepr-Digest: {digest}\r\n{connection}\r\n"
     );
-    write_all_with_progress(stream, head.as_bytes(), progress_timeout).await
+    write_all_with_progress(stream, head.as_bytes(), progress_timeout).await?;
+    metrics.record_response(206);
+    Ok(())
 }
 
 pub(crate) async fn write_not_modified(
@@ -181,10 +244,13 @@ pub(crate) async fn write_not_modified(
     etag: &str,
     close: bool,
     progress_timeout: Duration,
+    metrics: &Metrics,
 ) -> io::Result<()> {
     let connection = if close { "Connection: close\r\n" } else { "" };
     let head = format!("HTTP/1.1 304 Not Modified\r\nETag: {etag}\r\n{connection}\r\n");
-    write_all_with_progress(stream, head.as_bytes(), progress_timeout).await
+    write_all_with_progress(stream, head.as_bytes(), progress_timeout).await?;
+    metrics.record_response(304);
+    Ok(())
 }
 
 pub(crate) async fn write_empty_response(
@@ -192,16 +258,23 @@ pub(crate) async fn write_empty_response(
     status: Status,
     close: bool,
     progress_timeout: Duration,
+    metrics: &Metrics,
 ) -> io::Result<()> {
-    let (status_line, allow) = match status {
-        Status::BadRequest => ("HTTP/1.1 400 Bad Request", ""),
-        Status::NotFound => ("HTTP/1.1 404 Not Found", ""),
-        Status::MethodNotAllowed => ("HTTP/1.1 405 Method Not Allowed", "Allow: GET, HEAD\r\n"),
-        Status::RequestTimeout => ("HTTP/1.1 408 Request Timeout", ""),
+    let (status_line, allow, code) = match status {
+        Status::BadRequest => ("HTTP/1.1 400 Bad Request", "", 400),
+        Status::NotFound => ("HTTP/1.1 404 Not Found", "", 404),
+        Status::MethodNotAllowed => (
+            "HTTP/1.1 405 Method Not Allowed",
+            "Allow: GET, HEAD\r\n",
+            405,
+        ),
+        Status::RequestTimeout => ("HTTP/1.1 408 Request Timeout", "", 408),
     };
     let connection = if close { "Connection: close\r\n" } else { "" };
     let head = format!("{status_line}\r\nContent-Length: 0\r\n{allow}{connection}\r\n");
-    write_all_with_progress(stream, head.as_bytes(), progress_timeout).await
+    write_all_with_progress(stream, head.as_bytes(), progress_timeout).await?;
+    metrics.record_response(code);
+    Ok(())
 }
 
 fn invalid_request(message: &'static str) -> io::Error {

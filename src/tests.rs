@@ -35,6 +35,7 @@ mod checksum;
 mod config;
 mod connection;
 mod http;
+mod metrics;
 mod range;
 mod rate_limit;
 mod streaming;

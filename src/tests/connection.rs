@@ -85,6 +85,7 @@ async fn connection_tasks_finish_independently() {
         Duration::from_secs(5),
         Duration::from_secs(5),
         None,
+        Arc::new(crate::metrics::Metrics::new()),
     );
 
     let second_client = TcpStream::connect(("127.0.0.1", port))
@@ -100,6 +101,7 @@ async fn connection_tasks_finish_independently() {
         Duration::from_secs(5),
         Duration::from_secs(5),
         None,
+        Arc::new(crate::metrics::Metrics::new()),
     );
 
     drop(second_client);

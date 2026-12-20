@@ -8,7 +8,8 @@ use tokio::io::{AsyncReadExt, duplex};
 use tokio::net::TcpStream;
 
 use crate::{
-    accept_connection, bind_listener, http::write_all_with_progress, streaming::stream_file,
+    accept_connection, bind_listener, http::write_all_with_progress, metrics::Metrics,
+    streaming::stream_file,
 };
 
 struct Fixture(PathBuf);
@@ -41,6 +42,8 @@ async fn streams_exact_file_body_without_changing_bytes() {
     fs::write(&path, &expected).unwrap();
     let file = std::fs::File::open(path).unwrap();
     let expected_length = expected.len() as u64;
+    let metrics = std::sync::Arc::new(Metrics::new());
+    let send_metrics = std::sync::Arc::clone(&metrics);
 
     let listener = bind_listener(0).await.unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -54,6 +57,7 @@ async fn streams_exact_file_body_without_changing_bytes() {
             expected_length,
             Duration::from_secs(5),
             &mut limiter,
+            &send_metrics,
         )
         .await
     });
@@ -62,6 +66,11 @@ async fn streams_exact_file_body_without_changing_bytes() {
     client.read_to_end(&mut received).await.unwrap();
     send.await.unwrap().unwrap();
     assert_eq!(received, expected);
+    assert!(
+        metrics
+            .render()
+            .contains("artifact_server_artifact_bytes_sent_total 40000\n")
+    );
 }
 
 // TEST:(unit): Stalled writers hit their progress deadline.

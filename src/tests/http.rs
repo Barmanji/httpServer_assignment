@@ -5,7 +5,8 @@ use tokio::{net::TcpStream, sync::Semaphore};
 
 use crate::http::{RequestReader, parse_request};
 use crate::{
-    accept_connection, bind_listener, handle_connection, spawn_connection, tests::empty_root,
+    accept_connection, bind_listener, handle_connection, metrics::Metrics, spawn_connection,
+    tests::empty_root,
 };
 
 async fn connected_server_task() -> (TcpStream, tokio::task::JoinHandle<()>) {
@@ -31,6 +32,7 @@ async fn connected_server_task() -> (TcpStream, tokio::task::JoinHandle<()>) {
             Duration::from_secs(5),
             Duration::from_secs(5),
             None,
+            std::sync::Arc::new(Metrics::new()),
         ),
     )
 }
@@ -115,6 +117,7 @@ async fn server_returns_request_timeout_for_slow_headers() {
         Duration::from_millis(20),
         Duration::from_secs(1),
         None,
+        std::sync::Arc::new(Metrics::new()),
     ));
     client
         .write_all(b"GET / HTTP/1.1\r\nHost:")

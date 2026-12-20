@@ -10,6 +10,7 @@ use tokio::{
 mod artifact;
 mod checksum;
 mod http;
+mod metrics;
 mod range;
 mod rate_limit;
 mod streaming;
@@ -20,9 +21,10 @@ use artifact::ArtifactRoot;
 use checksum::{repr_digest, strong_etag};
 use http::{
     RequestReader, Status, multipart_content_length, new_multipart_boundary, write_empty_response,
-    write_file_headers, write_multipart_headers, write_not_modified, write_range_headers,
-    write_unsatisfiable_range,
+    write_file_headers, write_metrics_response, write_multipart_headers, write_not_modified,
+    write_range_headers, write_unsatisfiable_range,
 };
+use metrics::Metrics;
 use range::{ByteRange, parse_ranges, resolve_range};
 use streaming::{stream_file, stream_file_range, stream_multipart_ranges};
 
@@ -100,11 +102,19 @@ fn spawn_connection(
     header_timeout: Duration,
     write_timeout: Duration,
     rate_limit: Option<u64>,
+    metrics: Arc<Metrics>,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
         let _connection_slot = _permit;
-        if let Err(error) =
-            handle_connection(stream, root, header_timeout, write_timeout, rate_limit).await
+        if let Err(error) = handle_connection(
+            stream,
+            root,
+            header_timeout,
+            write_timeout,
+            rate_limit,
+            metrics,
+        )
+        .await
         {
             eprintln!("Connection error: {error}");
         }
@@ -117,7 +127,9 @@ async fn handle_connection(
     header_timeout: Duration,
     write_timeout: Duration,
     rate_limit: Option<u64>,
+    metrics: Arc<Metrics>,
 ) -> io::Result<()> {
+    let _connection = metrics.connection_started();
     let mut reader = RequestReader::new(header_timeout);
     let mut limiter = rate_limit
         .map(rate_limit::BandwidthLimiter::new)
@@ -134,6 +146,23 @@ async fn handle_connection(
                     request.method, request.target
                 );
                 let close = request.connection_close();
+                if request.target == "/metrics" && matches!(request.method.as_str(), "GET" | "HEAD")
+                {
+                    metrics.record_response(200);
+                    let body = metrics.render();
+                    write_metrics_response(
+                        &mut stream,
+                        &body,
+                        request.method == "HEAD",
+                        close,
+                        write_timeout,
+                    )
+                    .await?;
+                    if close {
+                        return Ok(());
+                    }
+                    continue;
+                }
                 match request.method.as_str() {
                     "GET" | "HEAD" => match root.open_artifact(&request.target) {
                         Ok(file) => {
@@ -145,8 +174,14 @@ async fn handle_connection(
                                 .header("If-None-Match")
                                 .is_some_and(|value| if_none_match_matches(value, etag.as_bytes()))
                             {
-                                write_not_modified(&mut stream, &etag, close, write_timeout)
-                                    .await?;
+                                write_not_modified(
+                                    &mut stream,
+                                    &etag,
+                                    close,
+                                    write_timeout,
+                                    &metrics,
+                                )
+                                .await?;
                                 if close {
                                     return Ok(());
                                 }
@@ -174,6 +209,7 @@ async fn handle_connection(
                                             length,
                                             close,
                                             write_timeout,
+                                            &metrics,
                                         )
                                         .await?;
                                     }
@@ -189,6 +225,7 @@ async fn handle_connection(
                                             &etag,
                                             close,
                                             write_timeout,
+                                            &metrics,
                                         )
                                         .await?;
                                         stream_file_range(
@@ -198,6 +235,7 @@ async fn handle_connection(
                                             end - start + 1,
                                             write_timeout,
                                             &mut limiter,
+                                            &metrics,
                                         )
                                         .await?;
                                     }
@@ -213,6 +251,7 @@ async fn handle_connection(
                                             &etag,
                                             close,
                                             write_timeout,
+                                            &metrics,
                                         )
                                         .await?;
                                         stream_multipart_ranges(
@@ -223,6 +262,7 @@ async fn handle_connection(
                                             &boundary,
                                             write_timeout,
                                             &mut limiter,
+                                            &metrics,
                                         )
                                         .await?;
                                     }
@@ -235,6 +275,7 @@ async fn handle_connection(
                                     &etag,
                                     close,
                                     write_timeout,
+                                    &metrics,
                                 )
                                 .await?;
                                 if request.method == "GET" {
@@ -244,6 +285,7 @@ async fn handle_connection(
                                         length,
                                         write_timeout,
                                         &mut limiter,
+                                        &metrics,
                                     )
                                     .await?;
                                 }
@@ -255,6 +297,7 @@ async fn handle_connection(
                                 Status::NotFound,
                                 close,
                                 write_timeout,
+                                &metrics,
                             )
                             .await?
                         }
@@ -265,6 +308,7 @@ async fn handle_connection(
                             Status::MethodNotAllowed,
                             close,
                             write_timeout,
+                            &metrics,
                         )
                         .await?
                     }
@@ -280,12 +324,25 @@ async fn handle_connection(
                     io::ErrorKind::InvalidData | io::ErrorKind::UnexpectedEof
                 ) =>
             {
-                write_empty_response(&mut stream, Status::BadRequest, true, write_timeout).await?;
+                write_empty_response(
+                    &mut stream,
+                    Status::BadRequest,
+                    true,
+                    write_timeout,
+                    &metrics,
+                )
+                .await?;
                 return Ok(());
             }
             Err(error) if error.kind() == io::ErrorKind::TimedOut => {
-                write_empty_response(&mut stream, Status::RequestTimeout, true, write_timeout)
-                    .await?;
+                write_empty_response(
+                    &mut stream,
+                    Status::RequestTimeout,
+                    true,
+                    write_timeout,
+                    &metrics,
+                )
+                .await?;
                 return Ok(());
             }
             Err(error) => return Err(error),
@@ -309,6 +366,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let listener = bind_listener(cli.port).await?;
     let root = Arc::new(ArtifactRoot::open(&cli.root)?);
     let slots = Arc::new(Semaphore::new(cli.max_connections));
+    let metrics = Arc::new(Metrics::new());
     let header_timeout = Duration::from_secs(cli.header_timeout_secs);
     let write_timeout = Duration::from_secs(cli.write_timeout_secs);
     println!("Listening on {}", listener.local_addr()?);
@@ -323,6 +381,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             header_timeout,
             write_timeout,
             cli.rate_limit,
+            Arc::clone(&metrics),
         );
     }
 }
