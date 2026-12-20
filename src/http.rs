@@ -49,6 +49,33 @@ pub(crate) async fn write_file_headers(
     stream.write_all(head.as_bytes()).await
 }
 
+pub(crate) async fn write_range_headers(
+    stream: &mut TcpStream,
+    start: u64,
+    end: u64,
+    total: u64,
+    close: bool,
+) -> io::Result<()> {
+    let length = end - start + 1;
+    let connection = if close { "Connection: close\r\n" } else { "" };
+    let head = format!(
+        "HTTP/1.1 206 Partial Content\r\nContent-Length: {length}\r\nContent-Range: bytes {start}-{end}/{total}\r\nContent-Type: application/octet-stream\r\nAccept-Ranges: bytes\r\n{connection}\r\n"
+    );
+    stream.write_all(head.as_bytes()).await
+}
+
+pub(crate) async fn write_unsatisfiable_range(
+    stream: &mut TcpStream,
+    total: u64,
+    close: bool,
+) -> io::Result<()> {
+    let connection = if close { "Connection: close\r\n" } else { "" };
+    let head = format!(
+        "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Length: 0\r\nContent-Range: bytes */{total}\r\n{connection}\r\n"
+    );
+    stream.write_all(head.as_bytes()).await
+}
+
 pub(crate) async fn write_empty_response(
     stream: &mut TcpStream,
     status: Status,

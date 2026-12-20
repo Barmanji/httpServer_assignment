@@ -34,22 +34,56 @@ impl Drop for Fixture {
 }
 
 async fn request(root: Arc<ArtifactRoot>, method: &str) -> Vec<u8> {
+    request_with_range(root, method, None).await
+}
+
+async fn request_with_range(root: Arc<ArtifactRoot>, method: &str, range: Option<&str>) -> Vec<u8> {
     let listener = bind_listener(0).await.unwrap();
     let port = listener.local_addr().unwrap().port();
     let mut client = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
     let (server, _) = accept_connection(&listener).await.unwrap();
     let task = tokio::spawn(handle_connection(server, root));
+    let range_header = range
+        .map(|value| format!("Range: {value}\r\n"))
+        .unwrap_or_default();
     client
-        .write_all(
-            format!("{method} /update.bin HTTP/1.1\r\nHost: local\r\nConnection: close\r\n\r\n")
-                .as_bytes(),
-        )
+        .write_all(format!("{method} /update.bin HTTP/1.1\r\nHost: local\r\n{range_header}Connection: close\r\n\r\n").as_bytes())
         .await
         .unwrap();
     let mut response = Vec::new();
     client.read_to_end(&mut response).await.unwrap();
     task.await.unwrap().unwrap();
     response
+}
+
+// TEST:(Integration): GET returns requested inclusive byte interval.
+#[tokio::test]
+async fn get_returns_a_closed_byte_range() {
+    let fixture = Fixture::new();
+    fs::write(fixture.0.join("update.bin"), b"0123456789").unwrap();
+    let root = Arc::new(ArtifactRoot::open(&fixture.0).unwrap());
+
+    let response = request_with_range(root, "GET", Some("bytes=2-5")).await;
+
+    assert_eq!(
+        response,
+        b"HTTP/1.1 206 Partial Content\r\nContent-Length: 4\r\nContent-Range: bytes 2-5/10\r\nContent-Type: application/octet-stream\r\nAccept-Ranges: bytes\r\nConnection: close\r\n\r\n2345"
+    );
+}
+
+// TEST:(Integration): Unsatisfiable range reports artifact size.
+#[tokio::test]
+async fn get_returns_416_for_out_of_bounds_range() {
+    let fixture = Fixture::new();
+    fs::write(fixture.0.join("update.bin"), b"0123456789").unwrap();
+    let root = Arc::new(ArtifactRoot::open(&fixture.0).unwrap());
+
+    let response = request_with_range(root, "GET", Some("bytes=10-12")).await;
+
+    assert_eq!(
+        response,
+        b"HTTP/1.1 416 Range Not Satisfiable\r\nContent-Length: 0\r\nContent-Range: bytes */10\r\nConnection: close\r\n\r\n"
+    );
 }
 
 // TEST:(Integration): GET returns file bytes and download headers.

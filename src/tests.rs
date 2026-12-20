@@ -34,4 +34,5 @@ mod artifact_http;
 mod config;
 mod connection;
 mod http;
+mod range;
 mod streaming;

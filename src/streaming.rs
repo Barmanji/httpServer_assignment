@@ -1,8 +1,8 @@
-use std::io;
+use std::io::{self, SeekFrom};
 
 use tokio::{
     fs::File,
-    io::{AsyncReadExt, AsyncWriteExt},
+    io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt},
     net::TcpStream,
 };
 
@@ -17,7 +17,17 @@ pub(crate) async fn stream_file(
     output: &mut TcpStream,
     length: u64,
 ) -> io::Result<()> {
+    stream_file_range(file, output, 0, length).await
+}
+
+pub(crate) async fn stream_file_range(
+    file: std::fs::File,
+    output: &mut TcpStream,
+    offset: u64,
+    length: u64,
+) -> io::Result<()> {
     let mut file = File::from_std(file);
+    file.seek(SeekFrom::Start(offset)).await?;
     let mut remaining = length;
     let mut buffer = [0; STREAM_BUFFER_BYTES];
 
