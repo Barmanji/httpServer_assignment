@@ -235,3 +235,56 @@ async fn connection_tasks_finish_independently() {
         .expect("first task should finish after its client disconnects")
         .expect("first task should not panic");
 }
+
+// TEST:(Integration): Incomplete headers cannot delay another client.
+#[tokio::test]
+async fn slow_header_client_does_not_block_normal_request() {
+    let root = empty_root();
+    let listener = bind_listener(0).await.expect("listener should bind");
+    let port = listener.local_addr().unwrap().port();
+    let mut slow = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    let (slow_stream, _) = accept_connection(&listener).await.unwrap();
+    let (_slow_shutdown_tx, slow_shutdown_rx) = watch::channel(false);
+    let slow_task = tokio::spawn(handle_connection(
+        slow_stream,
+        Arc::clone(&root.root),
+        Duration::from_secs(3),
+        Duration::from_secs(3),
+        None,
+        Arc::new(crate::metrics::Metrics::new()),
+        slow_shutdown_rx,
+    ));
+    slow.write_all(b"GET /missing HTTP/1.1\r\nHost:")
+        .await
+        .unwrap();
+
+    let mut normal = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    let (normal_stream, _) = accept_connection(&listener).await.unwrap();
+    let (_normal_shutdown_tx, normal_shutdown_rx) = watch::channel(false);
+    let normal_task = tokio::spawn(handle_connection(
+        normal_stream,
+        Arc::clone(&root.root),
+        Duration::from_secs(3),
+        Duration::from_secs(3),
+        None,
+        Arc::new(crate::metrics::Metrics::new()),
+        normal_shutdown_rx,
+    ));
+    normal
+        .write_all(b"GET /missing HTTP/1.1\r\nHost: local\r\nConnection: close\r\n\r\n")
+        .await
+        .unwrap();
+    let mut response = Vec::new();
+    timeout(Duration::from_secs(1), normal.read_to_end(&mut response))
+        .await
+        .expect("normal request should finish while slow headers remain open")
+        .unwrap();
+    assert_eq!(
+        response,
+        b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+    );
+    assert!(!slow_task.is_finished());
+    normal_task.await.unwrap().unwrap();
+    drop(slow);
+    let _ = slow_task.await.unwrap();
+}

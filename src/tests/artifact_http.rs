@@ -10,6 +10,7 @@ use std::{
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::TcpStream,
+    time::timeout,
 };
 
 use crate::{accept_connection, artifact::ArtifactRoot, bind_listener, handle_connection};
@@ -163,6 +164,62 @@ async fn changed_if_range_returns_replacement_from_start() {
             .any(|window| window == replacement_etag)
     );
     assert!(response.ends_with(b"new version"));
+}
+
+// TEST:(Integration): Active download keeps its opened artifact version.
+#[tokio::test]
+async fn replacement_does_not_change_active_download_bytes() {
+    let fixture = Fixture::new();
+    let old = vec![b'a'; 2_048];
+    let new = vec![b'b'; 2_048];
+    fs::write(fixture.0.join("update.bin"), &old).unwrap();
+    let root = Arc::new(ArtifactRoot::open(&fixture.0).unwrap());
+    let listener = bind_listener(0).await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let mut client = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    let (server, _) = accept_connection(&listener).await.unwrap();
+    let (_shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let task = tokio::spawn(handle_connection(
+        server,
+        Arc::clone(&root),
+        Duration::from_secs(5),
+        Duration::from_secs(5),
+        Some(1_024),
+        Arc::new(crate::metrics::Metrics::new()),
+        shutdown_rx,
+    ));
+    client
+        .write_all(b"GET /update.bin HTTP/1.1\r\nHost: local\r\nConnection: close\r\n\r\n")
+        .await
+        .unwrap();
+
+    let mut header = Vec::new();
+    let mut byte = [0; 1];
+    while !header.ends_with(b"\r\n\r\n") {
+        client.read_exact(&mut byte).await.unwrap();
+        header.push(byte[0]);
+    }
+    let mut first_half = vec![0; 1_024];
+    client.read_exact(&mut first_half).await.unwrap();
+    fs::write(fixture.0.join("replacement.bin"), &new).unwrap();
+    fs::rename(
+        fixture.0.join("replacement.bin"),
+        fixture.0.join("update.bin"),
+    )
+    .unwrap();
+
+    let mut last_half = Vec::new();
+    timeout(Duration::from_secs(3), client.read_to_end(&mut last_half))
+        .await
+        .expect("active transfer should finish")
+        .unwrap();
+    task.await.unwrap().unwrap();
+    assert!(header.starts_with(b"HTTP/1.1 200 OK\r\n"));
+    assert_eq!(first_half, old[..1_024]);
+    assert_eq!(last_half, old[1_024..]);
+
+    let current = request(root, "GET").await;
+    assert!(current.ends_with(&new));
 }
 
 // TEST:(Integration): Matching If-None-Match omits unchanged body.
