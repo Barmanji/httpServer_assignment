@@ -38,22 +38,109 @@ async fn request(root: Arc<ArtifactRoot>, method: &str) -> Vec<u8> {
 }
 
 async fn request_with_range(root: Arc<ArtifactRoot>, method: &str, range: Option<&str>) -> Vec<u8> {
+    let headers = range
+        .map(|value| format!("Range: {value}\r\n"))
+        .unwrap_or_default();
+    request_with_headers(root, method, &headers).await
+}
+
+async fn request_with_headers(root: Arc<ArtifactRoot>, method: &str, headers: &str) -> Vec<u8> {
     let listener = bind_listener(0).await.unwrap();
     let port = listener.local_addr().unwrap().port();
     let mut client = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
     let (server, _) = accept_connection(&listener).await.unwrap();
     let task = tokio::spawn(handle_connection(server, root));
-    let range_header = range
-        .map(|value| format!("Range: {value}\r\n"))
-        .unwrap_or_default();
     client
-        .write_all(format!("{method} /update.bin HTTP/1.1\r\nHost: local\r\n{range_header}Connection: close\r\n\r\n").as_bytes())
+        .write_all(
+            format!(
+                "{method} /update.bin HTTP/1.1\r\nHost: local\r\n{headers}Connection: close\r\n\r\n"
+            )
+            .as_bytes(),
+        )
         .await
         .unwrap();
     let mut response = Vec::new();
     client.read_to_end(&mut response).await.unwrap();
     task.await.unwrap().unwrap();
     response
+}
+
+// TEST:(Integration): Strong ETag identifies the exact artifact bytes.
+#[tokio::test]
+async fn get_returns_sha256_backed_strong_etag() {
+    let fixture = Fixture::new();
+    fs::write(fixture.0.join("update.bin"), b"robot update").unwrap();
+    let root = Arc::new(ArtifactRoot::open(&fixture.0).unwrap());
+
+    let response = request(root, "GET").await;
+
+    assert!(String::from_utf8(response).unwrap().contains(
+        "ETag: \"sha256-a30942b15ac095ef2affc86c12615bcc7c4f575cad43f7b036b68fd2d73017b5\"\r\n"
+    ));
+}
+
+// TEST:(Integration): Matching validator permits a safe resumed range.
+#[tokio::test]
+async fn matching_if_range_returns_partial_bytes() {
+    let fixture = Fixture::new();
+    fs::write(fixture.0.join("update.bin"), b"0123456789").unwrap();
+    let root = Arc::new(ArtifactRoot::open(&fixture.0).unwrap());
+
+    let response = request_with_headers(
+        root,
+        "GET",
+        "Range: bytes=5-\r\nIf-Range: \"sha256-84d89877f0d4041efb6bf91a16f0248f2fd573e6af05c19f96bedb9f882f7882\"\r\n",
+    )
+    .await;
+
+    assert!(response.starts_with(b"HTTP/1.1 206 Partial Content\r\n"));
+    assert!(response.ends_with(b"56789"));
+}
+
+// TEST:(Integration): Changed validator restarts with complete new artifact.
+#[tokio::test]
+async fn changed_if_range_returns_replacement_from_start() {
+    let fixture = Fixture::new();
+    fs::write(fixture.0.join("update.bin"), b"old version").unwrap();
+    let root = Arc::new(ArtifactRoot::open(&fixture.0).unwrap());
+    let replacement = fixture.0.join("replacement.bin");
+    fs::write(&replacement, b"new version").unwrap();
+    fs::rename(replacement, fixture.0.join("update.bin")).unwrap();
+
+    let response = request_with_headers(
+        root,
+        "GET",
+        "Range: bytes=4-\r\nIf-Range: \"sha256-810e0a408c7146f0af24c1a05aa7fc9a34bb16fcda2b0566ff2bba739f28e58e\"\r\n",
+    )
+    .await;
+
+    assert!(response.starts_with(b"HTTP/1.1 200 OK\r\n"));
+    let replacement_etag =
+        b"ETag: \"sha256-30e4af48343ed4e5b11ac1d072de79d7b02107894975ceda841cce472a63ab33\"\r\n";
+    assert!(
+        response
+            .windows(replacement_etag.len())
+            .any(|window| window == replacement_etag)
+    );
+    assert!(response.ends_with(b"new version"));
+}
+
+// TEST:(Integration): Matching If-None-Match omits unchanged body.
+#[tokio::test]
+async fn matching_if_none_match_returns_not_modified() {
+    let fixture = Fixture::new();
+    fs::write(fixture.0.join("update.bin"), b"robot update").unwrap();
+    let root = Arc::new(ArtifactRoot::open(&fixture.0).unwrap());
+
+    let response = request_with_headers(
+        root,
+        "GET",
+        "Range: bytes=4-\r\nIf-None-Match: W/\"sha256-a30942b15ac095ef2affc86c12615bcc7c4f575cad43f7b036b68fd2d73017b5\"\r\n",
+    )
+    .await;
+
+    assert!(response.starts_with(b"HTTP/1.1 304 Not Modified\r\n"));
+    assert!(response.ends_with(b"\r\n\r\n"));
 }
 
 // TEST:(Integration): GET returns requested inclusive byte interval.
@@ -67,7 +154,7 @@ async fn get_returns_a_closed_byte_range() {
 
     assert_eq!(
         response,
-        b"HTTP/1.1 206 Partial Content\r\nContent-Length: 4\r\nContent-Range: bytes 2-5/10\r\nContent-Type: application/octet-stream\r\nAccept-Ranges: bytes\r\nRepr-Digest: sha-256=:hNiYd/DUBB77a/kaFvAkjy/Vc+avBcGflr7bn4gveII=:\r\nConnection: close\r\n\r\n2345"
+        b"HTTP/1.1 206 Partial Content\r\nContent-Length: 4\r\nContent-Range: bytes 2-5/10\r\nContent-Type: application/octet-stream\r\nAccept-Ranges: bytes\r\nETag: \"sha256-84d89877f0d4041efb6bf91a16f0248f2fd573e6af05c19f96bedb9f882f7882\"\r\nRepr-Digest: sha-256=:hNiYd/DUBB77a/kaFvAkjy/Vc+avBcGflr7bn4gveII=:\r\nConnection: close\r\n\r\n2345"
     );
 }
 
@@ -97,7 +184,7 @@ async fn get_returns_open_ended_range() {
 
     assert_eq!(
         response,
-        b"HTTP/1.1 206 Partial Content\r\nContent-Length: 5\r\nContent-Range: bytes 5-9/10\r\nContent-Type: application/octet-stream\r\nAccept-Ranges: bytes\r\nRepr-Digest: sha-256=:hNiYd/DUBB77a/kaFvAkjy/Vc+avBcGflr7bn4gveII=:\r\nConnection: close\r\n\r\n56789"
+        b"HTTP/1.1 206 Partial Content\r\nContent-Length: 5\r\nContent-Range: bytes 5-9/10\r\nContent-Type: application/octet-stream\r\nAccept-Ranges: bytes\r\nETag: \"sha256-84d89877f0d4041efb6bf91a16f0248f2fd573e6af05c19f96bedb9f882f7882\"\r\nRepr-Digest: sha-256=:hNiYd/DUBB77a/kaFvAkjy/Vc+avBcGflr7bn4gveII=:\r\nConnection: close\r\n\r\n56789"
     );
 }
 
@@ -112,7 +199,7 @@ async fn get_returns_suffix_range() {
 
     assert_eq!(
         response,
-        b"HTTP/1.1 206 Partial Content\r\nContent-Length: 3\r\nContent-Range: bytes 7-9/10\r\nContent-Type: application/octet-stream\r\nAccept-Ranges: bytes\r\nRepr-Digest: sha-256=:hNiYd/DUBB77a/kaFvAkjy/Vc+avBcGflr7bn4gveII=:\r\nConnection: close\r\n\r\n789"
+        b"HTTP/1.1 206 Partial Content\r\nContent-Length: 3\r\nContent-Range: bytes 7-9/10\r\nContent-Type: application/octet-stream\r\nAccept-Ranges: bytes\r\nETag: \"sha256-84d89877f0d4041efb6bf91a16f0248f2fd573e6af05c19f96bedb9f882f7882\"\r\nRepr-Digest: sha-256=:hNiYd/DUBB77a/kaFvAkjy/Vc+avBcGflr7bn4gveII=:\r\nConnection: close\r\n\r\n789"
     );
 }
 
@@ -142,7 +229,7 @@ async fn get_clamps_closed_range_end_to_file_size() {
 
     assert_eq!(
         response,
-        b"HTTP/1.1 206 Partial Content\r\nContent-Length: 2\r\nContent-Range: bytes 8-9/10\r\nContent-Type: application/octet-stream\r\nAccept-Ranges: bytes\r\nRepr-Digest: sha-256=:hNiYd/DUBB77a/kaFvAkjy/Vc+avBcGflr7bn4gveII=:\r\nConnection: close\r\n\r\n89"
+        b"HTTP/1.1 206 Partial Content\r\nContent-Length: 2\r\nContent-Range: bytes 8-9/10\r\nContent-Type: application/octet-stream\r\nAccept-Ranges: bytes\r\nETag: \"sha256-84d89877f0d4041efb6bf91a16f0248f2fd573e6af05c19f96bedb9f882f7882\"\r\nRepr-Digest: sha-256=:hNiYd/DUBB77a/kaFvAkjy/Vc+avBcGflr7bn4gveII=:\r\nConnection: close\r\n\r\n89"
     );
 }
 
@@ -179,7 +266,7 @@ async fn get_ignores_unsatisfiable_member_when_another_matches() {
 
     assert_eq!(
         response,
-        b"HTTP/1.1 206 Partial Content\r\nContent-Length: 3\r\nContent-Range: bytes 2-4/10\r\nContent-Type: application/octet-stream\r\nAccept-Ranges: bytes\r\nRepr-Digest: sha-256=:hNiYd/DUBB77a/kaFvAkjy/Vc+avBcGflr7bn4gveII=:\r\nConnection: close\r\n\r\n234"
+        b"HTTP/1.1 206 Partial Content\r\nContent-Length: 3\r\nContent-Range: bytes 2-4/10\r\nContent-Type: application/octet-stream\r\nAccept-Ranges: bytes\r\nETag: \"sha256-84d89877f0d4041efb6bf91a16f0248f2fd573e6af05c19f96bedb9f882f7882\"\r\nRepr-Digest: sha-256=:hNiYd/DUBB77a/kaFvAkjy/Vc+avBcGflr7bn4gveII=:\r\nConnection: close\r\n\r\n234"
     );
 }
 
@@ -194,7 +281,7 @@ async fn get_returns_artifact_bytes_and_headers() {
 
     assert_eq!(
         response,
-        b"HTTP/1.1 200 OK\r\nContent-Length: 12\r\nContent-Type: application/octet-stream\r\nAccept-Ranges: bytes\r\nRepr-Digest: sha-256=:owlCsVrAle8q/8hsEmFbzHxPV1ytQ/ewNraP0tcwF7U=:\r\nConnection: close\r\n\r\nrobot update"
+        b"HTTP/1.1 200 OK\r\nContent-Length: 12\r\nContent-Type: application/octet-stream\r\nAccept-Ranges: bytes\r\nETag: \"sha256-a30942b15ac095ef2affc86c12615bcc7c4f575cad43f7b036b68fd2d73017b5\"\r\nRepr-Digest: sha-256=:owlCsVrAle8q/8hsEmFbzHxPV1ytQ/ewNraP0tcwF7U=:\r\nConnection: close\r\n\r\nrobot update"
     );
 }
 
@@ -225,6 +312,6 @@ async fn head_returns_headers_without_body() {
 
     assert_eq!(
         response,
-        b"HTTP/1.1 200 OK\r\nContent-Length: 12\r\nContent-Type: application/octet-stream\r\nAccept-Ranges: bytes\r\nRepr-Digest: sha-256=:owlCsVrAle8q/8hsEmFbzHxPV1ytQ/ewNraP0tcwF7U=:\r\nConnection: close\r\n\r\n"
+        b"HTTP/1.1 200 OK\r\nContent-Length: 12\r\nContent-Type: application/octet-stream\r\nAccept-Ranges: bytes\r\nETag: \"sha256-a30942b15ac095ef2affc86c12615bcc7c4f575cad43f7b036b68fd2d73017b5\"\r\nRepr-Digest: sha-256=:owlCsVrAle8q/8hsEmFbzHxPV1ytQ/ewNraP0tcwF7U=:\r\nConnection: close\r\n\r\n"
     );
 }

@@ -107,3 +107,14 @@ pub(crate) fn repr_digest(digest: &[u8; 32]) -> String {
     use base64::{Engine as _, engine::general_purpose::STANDARD};
     format!("sha-256=:{}:", STANDARD.encode(digest))
 }
+
+pub(crate) fn strong_etag(digest: &[u8; 32]) -> String {
+    let mut tag = String::with_capacity(7 + digest.len() * 2);
+    tag.push_str("\"sha256-");
+    for byte in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut tag, "{byte:02x}");
+    }
+    tag.push('"');
+    tag
+}

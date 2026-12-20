@@ -13,10 +13,11 @@ mod streaming;
 mod tests;
 
 use artifact::ArtifactRoot;
-use checksum::repr_digest;
+use checksum::{repr_digest, strong_etag};
 use http::{
     RequestReader, Status, multipart_content_length, new_multipart_boundary, write_empty_response,
-    write_file_headers, write_multipart_headers, write_range_headers, write_unsatisfiable_range,
+    write_file_headers, write_multipart_headers, write_not_modified, write_range_headers,
+    write_unsatisfiable_range,
 };
 use range::{ByteRange, parse_ranges, resolve_range};
 use streaming::{stream_file, stream_file_range, stream_multipart_ranges};
@@ -73,8 +74,26 @@ async fn handle_connection(mut stream: TcpStream, root: Arc<ArtifactRoot>) -> io
                     "GET" | "HEAD" => match root.open_artifact(&request.target) {
                         Ok(file) => {
                             let length = file.metadata()?.len();
+                            let digest_bytes = root.sha256(&file).await?;
+                            let digest = repr_digest(&digest_bytes);
+                            let etag = strong_etag(&digest_bytes);
+                            if request
+                                .header("If-None-Match")
+                                .is_some_and(|value| if_none_match_matches(value, etag.as_bytes()))
+                            {
+                                write_not_modified(&mut stream, &etag, close).await?;
+                                if close {
+                                    return Ok(());
+                                }
+                                continue;
+                            }
                             let byte_range = if request.method == "GET" {
-                                request.header("Range").and_then(parse_ranges)
+                                request.header("Range").and_then(|range| {
+                                    let validator_matches = request
+                                        .header("If-Range")
+                                        .is_none_or(|if_range| if_range == etag.as_bytes());
+                                    validator_matches.then(|| parse_ranges(range)).flatten()
+                                })
                             } else {
                                 None
                             };
@@ -89,13 +108,13 @@ async fn handle_connection(mut stream: TcpStream, root: Arc<ArtifactRoot>) -> io
                                             .await?;
                                     }
                                     [ByteRange::Closed { start, end }] => {
-                                        let digest = repr_digest(&root.sha256(&file).await?);
                                         write_range_headers(
                                             &mut stream,
                                             *start,
                                             *end,
                                             length,
                                             &digest,
+                                            &etag,
                                             close,
                                         )
                                         .await?;
@@ -108,7 +127,6 @@ async fn handle_connection(mut stream: TcpStream, root: Arc<ArtifactRoot>) -> io
                                         .await?;
                                     }
                                     _ => {
-                                        let digest = repr_digest(&root.sha256(&file).await?);
                                         let boundary = new_multipart_boundary()?;
                                         let body_length =
                                             multipart_content_length(&resolved, length, &boundary)?;
@@ -117,6 +135,7 @@ async fn handle_connection(mut stream: TcpStream, root: Arc<ArtifactRoot>) -> io
                                             &boundary,
                                             body_length,
                                             &digest,
+                                            &etag,
                                             close,
                                         )
                                         .await?;
@@ -131,8 +150,8 @@ async fn handle_connection(mut stream: TcpStream, root: Arc<ArtifactRoot>) -> io
                                     }
                                 }
                             } else {
-                                let digest = repr_digest(&root.sha256(&file).await?);
-                                write_file_headers(&mut stream, length, &digest, close).await?;
+                                write_file_headers(&mut stream, length, &digest, &etag, close)
+                                    .await?;
                                 if request.method == "GET" {
                                     stream_file(file, &mut stream, length).await?;
                                 }
@@ -161,6 +180,13 @@ async fn handle_connection(mut stream: TcpStream, root: Arc<ArtifactRoot>) -> io
             Err(error) => return Err(error),
         }
     }
+}
+
+fn if_none_match_matches(header: &[u8], current_etag: &[u8]) -> bool {
+    header.split(|byte| *byte == b',').any(|candidate| {
+        let candidate = candidate.trim_ascii();
+        candidate == b"*" || candidate.strip_prefix(b"W/").unwrap_or(candidate) == current_etag
+    })
 }
 
 #[tokio::main]
