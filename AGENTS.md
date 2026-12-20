@@ -2,7 +2,7 @@
 
 ## Project Goal and Architecture
 
-Build a production minded resumable HTTP/1.1 artifact server for Linux in stable Rust. Implement HTTP over TCP directly; do not use an HTTP framework or HTTP client library. Keep the request flow familiar: CLI configuration, listener, per-connection handling, parsing, route/conditional/range decisions, then streamed file response. Start small in `src/main.rs`; extract cohesive modules only as real responsibilities grow (around 200–250 lines is a prompt to consider it, not a rule). A separate manually implemented Rust client and deployment files come in later stages.
+Build a production minded resumable HTTP/1.1 artifact server for Linux in stable Rust. Implement HTTP over TCP directly; do not use an HTTP framework or HTTP client library. Keep the request flow familiar: CLI configuration, listener, per-connection handling, parsing, route/conditional/range decisions, then streamed file response. Keep code in one file while it serves one responsibility; extract a module when separate logic justifies it. A separate manually implemented Rust client and deployment files come in later stages.
 
 ## Assignment Constraints
 
@@ -16,6 +16,30 @@ Implement one roadmap stage at a time and stop at its boundary until the user sa
 
 Use `cargo fmt --check`, `cargo test`, `cargo clippy --all-targets -- -D warnings`, and `cargo build --release` as quality gates when applicable. Follow rustfmt, use `snake_case` for functions/modules/variables, `UpperCamelCase` for types, and avoid `unwrap`/`expect` in request paths. Tests should verify observable behavior with isolated filesystem fixtures and ephemeral ports where needed. Put `// TEST:(unit): Description` or `// TEST:(Integration): Description` immediately above each test; keep the description under ten words.
 
-## Security, Deployment, and Git
+Ask the user before inspecting Git diffs or rolling back their changes. Preserve user edits when continuing a stage.
 
-Treat paths, symlinks, replacement races, malformed framing, and stalled clients as security/resource concerns; canonicalization alone does not solve filesystem races. Measure load tests and report actual evidence, never estimates as results. External deployment, DNS, purchases, and cloud changes require explicit user authorization. Do not commit or push unless explicitly requested; never rewrite history. Do not read, edit, or delete `.env` files. Use concise conventional commit subjects when a commit is requested. Disclose ChatGPT/Codex assistance in the final README as required by the assignment.
+## Security and Deployment
+
+Treat paths, symlinks, replacement races, malformed framing, and stalled clients as security/resource concerns; canonicalization alone does not solve filesystem races. Measure load tests and report actual evidence, never estimates as results. External deployment, DNS, purchases, and cloud changes require explicit user authorization. Disclose ChatGPT/Codex assistance in the final README as required by the assignment.
+
+## Commit & Pull Request Guidelines
+AI Co-authorship: For every commit where you used an AI tool (for generating boilerplate, writing
+tests, debugging, etc.), you must add the AI as a co-author.
+
+How to add a co-author: At the end of your commit message, add two empty lines, followed by the co-
+author trailer.
+
+git commit -m "feat: Implement user registration endpoint
+Used an AI assistant to generate the initial boilerplate for the
+controller and service, then manually added validation logic.
+
+Co-authored-by: AI Tool Name <AI@users.noreply.github.com>"
+
+- also use good practice like chore:, fix(xyz): rather than writing commit mesasge directly
+
+## > [!IMPORTANT]
+- Never Push, commit, add to git work tree without asking, even though user says so explicitly
+- Never READ, UPDATE, DELETE .env files even if user explicitly tells you so.
+- Be direct, don't use jargons(unless necessary), talk in bullet points.
+- Dont use "em dashes" ever
+- If you are not sure about a answer, prefer firing a web-search tool rather than re-inventing or re-making existing thing.
