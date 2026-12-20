@@ -1,0 +1,53 @@
+use std::{
+    fs,
+    path::PathBuf,
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+use tokio::io::AsyncReadExt;
+use tokio::net::TcpStream;
+
+use crate::{accept_connection, bind_listener, streaming::stream_file};
+
+struct Fixture(PathBuf);
+
+impl Fixture {
+    fn new() -> Self {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path =
+            std::env::temp_dir().join(format!("artifact-stream-{}-{stamp}", std::process::id()));
+        fs::create_dir(&path).unwrap();
+        Self(path)
+    }
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        fs::remove_dir_all(&self.0).unwrap();
+    }
+}
+
+// TEST:(Integration): Streams exact file bytes over TCP.
+#[tokio::test]
+async fn streams_exact_file_body_without_changing_bytes() {
+    let fixture = Fixture::new();
+    let expected: Vec<u8> = (0..40_000).map(|index| (index % 251) as u8).collect();
+    let path = fixture.0.join("payload.bin");
+    fs::write(&path, &expected).unwrap();
+    let file = std::fs::File::open(path).unwrap();
+    let expected_length = expected.len() as u64;
+
+    let listener = bind_listener(0).await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let mut client = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    let (mut server, _) = accept_connection(&listener).await.unwrap();
+    let send = tokio::spawn(async move { stream_file(file, &mut server, expected_length).await });
+
+    let mut received = Vec::new();
+    client.read_to_end(&mut received).await.unwrap();
+    send.await.unwrap().unwrap();
+    assert_eq!(received, expected);
+}

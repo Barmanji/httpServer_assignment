@@ -6,6 +6,7 @@ use tokio::task::JoinHandle;
 
 mod artifact;
 mod http;
+mod streaming;
 #[cfg(test)]
 mod tests;
 
