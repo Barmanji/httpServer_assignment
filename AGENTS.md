@@ -14,7 +14,7 @@ Implement one roadmap stage at a time and stop at its boundary until the user sa
 
 ## Commands and Style
 
-Use `cargo fmt --check`, `cargo test`, `cargo clippy --all-targets -- -D warnings`, and `cargo build --release` as quality gates when applicable. Follow rustfmt, use `snake_case` for functions/modules/variables, `UpperCamelCase` for types, and avoid `unwrap`/`expect` in request paths. Tests should verify observable behavior with isolated filesystem fixtures and ephemeral ports where needed.
+Use `cargo fmt --check`, `cargo test`, `cargo clippy --all-targets -- -D warnings`, and `cargo build --release` as quality gates when applicable. Follow rustfmt, use `snake_case` for functions/modules/variables, `UpperCamelCase` for types, and avoid `unwrap`/`expect` in request paths. Tests should verify observable behavior with isolated filesystem fixtures and ephemeral ports where needed. Put `// TEST:(unit): Description` or `// TEST:(Integration): Description` immediately above each test; keep the description under ten words.
 
 ## Security, Deployment, and Git
 
