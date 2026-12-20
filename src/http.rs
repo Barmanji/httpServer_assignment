@@ -37,6 +37,18 @@ pub(crate) enum Status {
     MethodNotAllowed,
 }
 
+pub(crate) async fn write_file_headers(
+    stream: &mut TcpStream,
+    length: u64,
+    close: bool,
+) -> io::Result<()> {
+    let connection = if close { "Connection: close\r\n" } else { "" };
+    let head = format!(
+        "HTTP/1.1 200 OK\r\nContent-Length: {length}\r\nContent-Type: application/octet-stream\r\nAccept-Ranges: bytes\r\n{connection}\r\n"
+    );
+    stream.write_all(head.as_bytes()).await
+}
+
 pub(crate) async fn write_empty_response(
     stream: &mut TcpStream,
     status: Status,

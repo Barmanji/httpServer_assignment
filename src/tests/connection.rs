@@ -1,6 +1,6 @@
 use tokio::net::TcpStream;
 
-use crate::{accept_connection, bind_listener, spawn_connection};
+use crate::{accept_connection, bind_listener, spawn_connection, tests::empty_root};
 
 // TEST:(Integration): Accepts a real local TCP connection.
 #[tokio::test]
@@ -34,6 +34,7 @@ async fn connection_tasks_finish_independently() {
         .local_addr()
         .expect("bound listener should have a local address")
         .port();
+    let root = empty_root();
 
     let first_client = TcpStream::connect(("127.0.0.1", port))
         .await
@@ -41,7 +42,7 @@ async fn connection_tasks_finish_independently() {
     let (first_stream, _) = accept_connection(&listener)
         .await
         .expect("server should accept first client");
-    let first_task = spawn_connection(first_stream);
+    let first_task = spawn_connection(first_stream, root.root.clone());
 
     let second_client = TcpStream::connect(("127.0.0.1", port))
         .await
@@ -49,7 +50,7 @@ async fn connection_tasks_finish_independently() {
     let (second_stream, _) = accept_connection(&listener)
         .await
         .expect("server should accept second client");
-    let second_task = spawn_connection(second_stream);
+    let second_task = spawn_connection(second_stream, root.root.clone());
 
     drop(second_client);
     timeout(Duration::from_secs(1), second_task)

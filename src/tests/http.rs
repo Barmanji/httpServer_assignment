@@ -2,9 +2,10 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
 use crate::http::{RequestReader, parse_request};
-use crate::{accept_connection, bind_listener, spawn_connection};
+use crate::{accept_connection, bind_listener, spawn_connection, tests::empty_root};
 
 async fn connected_server_task() -> (TcpStream, tokio::task::JoinHandle<()>) {
+    let root = empty_root();
     let listener = bind_listener(0).await.expect("listener should bind");
     let port = listener.local_addr().expect("listener address").port();
     let client = TcpStream::connect(("127.0.0.1", port))
@@ -13,7 +14,7 @@ async fn connected_server_task() -> (TcpStream, tokio::task::JoinHandle<()>) {
     let (server_stream, _) = accept_connection(&listener)
         .await
         .expect("server should accept client");
-    (client, spawn_connection(server_stream))
+    (client, spawn_connection(server_stream, root.root.clone()))
 }
 
 // TEST:(Integration): Parses headers split across TCP writes.

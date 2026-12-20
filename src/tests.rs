@@ -1,4 +1,36 @@
+use std::{
+    fs,
+    path::PathBuf,
+    sync::Arc,
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+use crate::artifact::ArtifactRoot;
+
+pub(crate) struct EmptyRoot {
+    pub(crate) root: Arc<ArtifactRoot>,
+    path: PathBuf,
+}
+
+pub(crate) fn empty_root() -> EmptyRoot {
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let path = std::env::temp_dir().join(format!("artifact-empty-{}-{stamp}", std::process::id()));
+    fs::create_dir(&path).unwrap();
+    let root = Arc::new(ArtifactRoot::open(&path).unwrap());
+    EmptyRoot { root, path }
+}
+
+impl Drop for EmptyRoot {
+    fn drop(&mut self) {
+        fs::remove_dir_all(&self.path).unwrap();
+    }
+}
+
 mod artifact;
+mod artifact_http;
 mod config;
 mod connection;
 mod http;

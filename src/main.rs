@@ -1,4 +1,4 @@
-use std::{io, net::SocketAddr, path::PathBuf};
+use std::{io, net::SocketAddr, path::PathBuf, sync::Arc};
 
 use clap::Parser;
 use tokio::net::{TcpListener, TcpStream};
@@ -11,7 +11,8 @@ mod streaming;
 mod tests;
 
 use artifact::ArtifactRoot;
-use http::{RequestReader, Status, write_empty_response};
+use http::{RequestReader, Status, write_empty_response, write_file_headers};
+use streaming::stream_file;
 
 #[derive(Debug, Parser)]
 #[command(version, about = "Serve immutable software artifacts over HTTP")]
@@ -39,15 +40,15 @@ async fn accept_connection(listener: &TcpListener) -> io::Result<(TcpStream, Soc
     listener.accept().await
 }
 
-fn spawn_connection(stream: TcpStream) -> JoinHandle<()> {
+fn spawn_connection(stream: TcpStream, root: Arc<ArtifactRoot>) -> JoinHandle<()> {
     tokio::spawn(async move {
-        if let Err(error) = handle_connection(stream).await {
+        if let Err(error) = handle_connection(stream, root).await {
             eprintln!("Connection error: {error}");
         }
     })
 }
 
-async fn handle_connection(mut stream: TcpStream) -> io::Result<()> {
+async fn handle_connection(mut stream: TcpStream, root: Arc<ArtifactRoot>) -> io::Result<()> {
     let mut reader = RequestReader::new();
     loop {
         match reader.read_request(&mut stream).await {
@@ -61,11 +62,21 @@ async fn handle_connection(mut stream: TcpStream) -> io::Result<()> {
                     request.method, request.target
                 );
                 let close = request.connection_close();
-                let status = match request.method.as_str() {
-                    "GET" | "HEAD" => Status::NotFound,
-                    _ => Status::MethodNotAllowed,
-                };
-                write_empty_response(&mut stream, status, close).await?;
+                match request.method.as_str() {
+                    "GET" | "HEAD" => match root.open_artifact(&request.target) {
+                        Ok(file) => {
+                            let length = file.metadata()?.len();
+                            write_file_headers(&mut stream, length, close).await?;
+                            if request.method == "GET" {
+                                stream_file(file, &mut stream, length).await?;
+                            }
+                        }
+                        Err(_) => {
+                            write_empty_response(&mut stream, Status::NotFound, close).await?
+                        }
+                    },
+                    _ => write_empty_response(&mut stream, Status::MethodNotAllowed, close).await?,
+                }
                 if close {
                     return Ok(());
                 }
@@ -91,11 +102,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     validate_root(&cli.root)?;
 
     let listener = bind_listener(cli.port).await?;
+    let root = Arc::new(ArtifactRoot::open(&cli.root)?);
     println!("Listening on {}", listener.local_addr()?);
 
     loop {
         let (stream, peer) = accept_connection(&listener).await?;
         println!("Accepted TCP connection from {peer}");
-        spawn_connection(stream);
+        spawn_connection(stream, Arc::clone(&root));
     }
 }
