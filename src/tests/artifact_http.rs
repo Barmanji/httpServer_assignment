@@ -55,11 +55,12 @@ async fn request_with_range(root: Arc<ArtifactRoot>, method: &str, range: Option
 }
 
 async fn request_with_headers(root: Arc<ArtifactRoot>, method: &str, headers: &str) -> Vec<u8> {
-    request_with_rate(root, method, headers, None).await
+    request_with_rate(root, "/update.bin", method, headers, None).await
 }
 
 async fn request_with_rate(
     root: Arc<ArtifactRoot>,
+    target: &str,
     method: &str,
     headers: &str,
     rate_limit: Option<u64>,
@@ -81,7 +82,7 @@ async fn request_with_rate(
     client
         .write_all(
             format!(
-                "{method} /update.bin HTTP/1.1\r\nHost: local\r\n{headers}Connection: close\r\n\r\n"
+                "{method} {target} HTTP/1.1\r\nHost: local\r\n{headers}Connection: close\r\n\r\n"
             )
             .as_bytes(),
         )
@@ -93,6 +94,44 @@ async fn request_with_rate(
     response
 }
 
+// TEST:(Integration): Query strings preserve artifact routing.
+#[tokio::test]
+async fn query_strings_preserve_get_head_and_range_routing() {
+    let fixture = Fixture::new();
+    fs::write(fixture.0.join("update.bin"), b"0123456789").unwrap();
+    let root = Arc::new(ArtifactRoot::open(&fixture.0).unwrap());
+
+    let get = request_with_rate(root.clone(), "/update.bin?", "GET", "", None).await;
+    assert!(get.starts_with(b"HTTP/1.1 200 OK\r\n"));
+    assert!(get.ends_with(b"0123456789"));
+
+    let head = request_with_rate(root.clone(), "/update.bin?one=1&two=2", "HEAD", "", None).await;
+    assert!(head.starts_with(b"HTTP/1.1 200 OK\r\n"));
+    assert!(head.ends_with(b"\r\n\r\n"));
+
+    let range = request_with_rate(
+        root,
+        "/update.bin?test=1&empty=",
+        "GET",
+        "Range: bytes=2-5\r\n",
+        None,
+    )
+    .await;
+    assert!(range.starts_with(b"HTTP/1.1 206 Partial Content\r\n"));
+    assert!(range.ends_with(b"2345"));
+}
+
+// TEST:(Integration): Missing queried artifacts remain not found.
+#[tokio::test]
+async fn queried_missing_artifact_returns_not_found() {
+    let fixture = Fixture::new();
+    let root = Arc::new(ArtifactRoot::open(&fixture.0).unwrap());
+
+    let response = request_with_rate(root, "/missing.bin?test=1", "GET", "", None).await;
+
+    assert!(response.starts_with(b"HTTP/1.1 404 Not Found\r\n"));
+}
+
 // TEST:(Integration): Configured rate paces streamed artifact body.
 #[tokio::test]
 async fn rate_limit_paces_artifact_transfer() {
@@ -102,7 +141,7 @@ async fn rate_limit_paces_artifact_transfer() {
     let root = Arc::new(ArtifactRoot::open(&fixture.0).unwrap());
     let started = std::time::Instant::now();
 
-    let response = request_with_rate(root, "GET", "", Some(1_000)).await;
+    let response = request_with_rate(root, "/update.bin", "GET", "", Some(1_000)).await;
 
     assert!(started.elapsed() >= Duration::from_millis(400));
     assert!(response.ends_with(&contents));

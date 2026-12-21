@@ -54,7 +54,9 @@ async fn metrics_endpoint_returns_prometheus_text() {
         shutdown_rx,
     ));
     client
-        .write_all(b"GET /metrics HTTP/1.1\r\nHost: local\r\nConnection: close\r\n\r\n")
+        .write_all(
+            b"GET /metrics?test=1&empty= HTTP/1.1\r\nHost: local\r\nConnection: close\r\n\r\n",
+        )
         .await
         .expect("metrics request should be sent");
     let mut response = Vec::new();

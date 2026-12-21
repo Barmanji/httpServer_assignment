@@ -180,7 +180,7 @@ async fn handle_connection(
                     request.method, request.target
                 );
                 let close = request.connection_close();
-                if request.target == "/metrics" && matches!(request.method.as_str(), "GET" | "HEAD")
+                if request.path() == "/metrics" && matches!(request.method.as_str(), "GET" | "HEAD")
                 {
                     metrics.record_response(200);
                     let body = metrics.render();
@@ -198,7 +198,7 @@ async fn handle_connection(
                     continue;
                 }
                 match request.method.as_str() {
-                    "GET" | "HEAD" => match root.open_artifact(&request.target) {
+                    "GET" | "HEAD" => match root.open_artifact(request.path()) {
                         Ok(file) => {
                             let (length, digest_bytes) = match artifact_details(&root, &file).await
                             {
