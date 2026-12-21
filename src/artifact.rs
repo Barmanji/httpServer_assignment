@@ -28,7 +28,6 @@ impl ArtifactRoot {
         self.checksums.sha256(file).await
     }
 
-    #[allow(dead_code, reason = "used by file streaming in Stage 07")]
     pub fn open_artifact(&self, target: &str) -> io::Result<File> {
         let path = target.strip_prefix('/').ok_or_else(invalid_path)?;
         if path.is_empty()

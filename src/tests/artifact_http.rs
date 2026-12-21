@@ -13,7 +13,9 @@ use tokio::{
     time::timeout,
 };
 
-use crate::{accept_connection, artifact::ArtifactRoot, bind_listener, handle_connection};
+use crate::{
+    accept_connection, artifact::ArtifactRoot, bind_listener, handle_connection, http::Status,
+};
 
 struct Fixture(PathBuf);
 
@@ -240,6 +242,127 @@ async fn matching_if_none_match_returns_not_modified() {
     assert!(response.ends_with(b"\r\n\r\n"));
 }
 
+// TEST:(Integration): If-Match requires a current strong validator.
+#[tokio::test]
+async fn if_match_uses_strong_comparison_and_precedes_cache_conditions() {
+    let fixture = Fixture::new();
+    fs::write(fixture.0.join("update.bin"), b"robot update").unwrap();
+    let root = Arc::new(ArtifactRoot::open(&fixture.0).unwrap());
+    let etag = "\"sha256-a30942b15ac095ef2affc86c12615bcc7c4f575cad43f7b036b68fd2d73017b5\"";
+    let cases = [
+        (format!("If-Match: {etag}\r\n"), 200),
+        ("If-Match: *\r\n".to_owned(), 200),
+        (format!("If-Match: W/{etag}\r\n"), 412),
+        ("If-Match: \"other\"\r\n".to_owned(), 412),
+        (
+            format!("If-Match: \"other\"\r\nIf-None-Match: {etag}\r\n"),
+            412,
+        ),
+    ];
+
+    for (headers, status) in cases {
+        let response = request_with_headers(Arc::clone(&root), "GET", &headers).await;
+        assert!(
+            response.starts_with(format!("HTTP/1.1 {status} ").as_bytes()),
+            "unexpected response for {headers:?}"
+        );
+        if status == 412 {
+            assert!(response.ends_with(b"\r\n\r\n"));
+        }
+    }
+}
+
+// TEST:(Integration): Repeated conditional lines retain all validators.
+#[tokio::test]
+async fn repeated_conditional_fields_are_evaluated_safely() {
+    let fixture = Fixture::new();
+    fs::write(fixture.0.join("update.bin"), b"robot update").unwrap();
+    let root = Arc::new(ArtifactRoot::open(&fixture.0).unwrap());
+    let etag = "\"sha256-a30942b15ac095ef2affc86c12615bcc7c4f575cad43f7b036b68fd2d73017b5\"";
+
+    let cache = request_with_headers(
+        Arc::clone(&root),
+        "GET",
+        &format!("If-None-Match: \"other\"\r\nIf-None-Match: {etag}\r\n"),
+    )
+    .await;
+    assert!(cache.starts_with(b"HTTP/1.1 304 Not Modified\r\n"));
+
+    let match_response = request_with_headers(
+        Arc::clone(&root),
+        "GET",
+        &format!("If-Match: \"other\"\r\nIf-Match: {etag}\r\n"),
+    )
+    .await;
+    assert!(match_response.starts_with(b"HTTP/1.1 200 OK\r\n"));
+
+    let ambiguous_range = request_with_headers(
+        root,
+        "GET",
+        &format!("Range: bytes=3-\r\nIf-Range: {etag}\r\nIf-Range: \"other\"\r\n"),
+    )
+    .await;
+    assert!(ambiguous_range.starts_with(b"HTTP/1.1 200 OK\r\n"));
+    assert!(ambiguous_range.ends_with(b"robot update"));
+}
+
+// TEST:(Integration): Successful and failed responses include HTTP dates.
+#[tokio::test]
+async fn responses_include_valid_http_dates() {
+    let fixture = Fixture::new();
+    fs::write(fixture.0.join("update.bin"), b"robot update").unwrap();
+    let root = Arc::new(ArtifactRoot::open(&fixture.0).unwrap());
+    for path in ["GET", "HEAD"] {
+        let response = request(Arc::clone(&root), path).await;
+        let head = String::from_utf8_lossy(
+            &response[..response.windows(4).position(|w| w == b"\r\n\r\n").unwrap()],
+        );
+        let date = head
+            .lines()
+            .find_map(|line| line.strip_prefix("Date: "))
+            .expect("Date header");
+        let parsed = httpdate::parse_http_date(date).expect("valid HTTP date");
+        assert!(parsed.elapsed().unwrap_or_default() < Duration::from_secs(5));
+    }
+    let response = request_with_headers(root, "GET", "If-Match: \"other\"\r\n").await;
+    let head = String::from_utf8_lossy(&response);
+    let date = head
+        .lines()
+        .find_map(|line| line.strip_prefix("Date: "))
+        .expect("Date header on 412");
+    assert!(httpdate::parse_http_date(date).is_ok());
+}
+
+// TEST:(unit): Expected path failures differ from internal faults.
+#[test]
+fn artifact_errors_get_appropriate_http_statuses() {
+    let cases = [
+        (
+            std::io::Error::from(std::io::ErrorKind::NotFound),
+            Status::NotFound,
+        ),
+        (
+            std::io::Error::from(std::io::ErrorKind::PermissionDenied),
+            Status::Forbidden,
+        ),
+        (
+            std::io::Error::from(std::io::ErrorKind::InvalidInput),
+            Status::NotFound,
+        ),
+        (
+            std::io::Error::from_raw_os_error(rustix::io::Errno::LOOP.raw_os_error()),
+            Status::NotFound,
+        ),
+        (
+            std::io::Error::from_raw_os_error(rustix::io::Errno::IO.raw_os_error()),
+            Status::InternalServerError,
+        ),
+    ];
+    for (error, expected) in cases {
+        assert_eq!(crate::artifact_error_status(&error), expected);
+    }
+}
+
 // TEST:(Integration): GET returns requested inclusive byte interval.
 #[tokio::test]
 async fn get_returns_a_closed_byte_range() {
@@ -250,7 +373,7 @@ async fn get_returns_a_closed_byte_range() {
     let response = request_with_range(root, "GET", Some("bytes=2-5")).await;
 
     assert_eq!(
-        response,
+        crate::tests::without_date(&response),
         b"HTTP/1.1 206 Partial Content\r\nContent-Length: 4\r\nContent-Range: bytes 2-5/10\r\nContent-Type: application/octet-stream\r\nAccept-Ranges: bytes\r\nETag: \"sha256-84d89877f0d4041efb6bf91a16f0248f2fd573e6af05c19f96bedb9f882f7882\"\r\nRepr-Digest: sha-256=:hNiYd/DUBB77a/kaFvAkjy/Vc+avBcGflr7bn4gveII=:\r\nConnection: close\r\n\r\n2345"
     );
 }
@@ -265,7 +388,7 @@ async fn get_returns_416_for_out_of_bounds_range() {
     let response = request_with_range(root, "GET", Some("bytes=10-12")).await;
 
     assert_eq!(
-        response,
+        crate::tests::without_date(&response),
         b"HTTP/1.1 416 Range Not Satisfiable\r\nContent-Length: 0\r\nContent-Range: bytes */10\r\nConnection: close\r\n\r\n"
     );
 }
@@ -280,7 +403,7 @@ async fn get_returns_open_ended_range() {
     let response = request_with_range(root, "GET", Some("bytes=5-")).await;
 
     assert_eq!(
-        response,
+        crate::tests::without_date(&response),
         b"HTTP/1.1 206 Partial Content\r\nContent-Length: 5\r\nContent-Range: bytes 5-9/10\r\nContent-Type: application/octet-stream\r\nAccept-Ranges: bytes\r\nETag: \"sha256-84d89877f0d4041efb6bf91a16f0248f2fd573e6af05c19f96bedb9f882f7882\"\r\nRepr-Digest: sha-256=:hNiYd/DUBB77a/kaFvAkjy/Vc+avBcGflr7bn4gveII=:\r\nConnection: close\r\n\r\n56789"
     );
 }
@@ -295,7 +418,7 @@ async fn get_returns_suffix_range() {
     let response = request_with_range(root, "GET", Some("bytes=-3")).await;
 
     assert_eq!(
-        response,
+        crate::tests::without_date(&response),
         b"HTTP/1.1 206 Partial Content\r\nContent-Length: 3\r\nContent-Range: bytes 7-9/10\r\nContent-Type: application/octet-stream\r\nAccept-Ranges: bytes\r\nETag: \"sha256-84d89877f0d4041efb6bf91a16f0248f2fd573e6af05c19f96bedb9f882f7882\"\r\nRepr-Digest: sha-256=:hNiYd/DUBB77a/kaFvAkjy/Vc+avBcGflr7bn4gveII=:\r\nConnection: close\r\n\r\n789"
     );
 }
@@ -310,7 +433,7 @@ async fn empty_artifact_returns_unsatisfied_range() {
     let response = request_with_range(root, "GET", Some("bytes=0-")).await;
 
     assert_eq!(
-        response,
+        crate::tests::without_date(&response),
         b"HTTP/1.1 416 Range Not Satisfiable\r\nContent-Length: 0\r\nContent-Range: bytes */0\r\nConnection: close\r\n\r\n"
     );
 }
@@ -325,7 +448,7 @@ async fn get_clamps_closed_range_end_to_file_size() {
     let response = request_with_range(root, "GET", Some("bytes=8-50")).await;
 
     assert_eq!(
-        response,
+        crate::tests::without_date(&response),
         b"HTTP/1.1 206 Partial Content\r\nContent-Length: 2\r\nContent-Range: bytes 8-9/10\r\nContent-Type: application/octet-stream\r\nAccept-Ranges: bytes\r\nETag: \"sha256-84d89877f0d4041efb6bf91a16f0248f2fd573e6af05c19f96bedb9f882f7882\"\r\nRepr-Digest: sha-256=:hNiYd/DUBB77a/kaFvAkjy/Vc+avBcGflr7bn4gveII=:\r\nConnection: close\r\n\r\n89"
     );
 }
@@ -362,7 +485,7 @@ async fn get_ignores_unsatisfiable_member_when_another_matches() {
     let response = request_with_range(root, "GET", Some("bytes=20-30,2-4")).await;
 
     assert_eq!(
-        response,
+        crate::tests::without_date(&response),
         b"HTTP/1.1 206 Partial Content\r\nContent-Length: 3\r\nContent-Range: bytes 2-4/10\r\nContent-Type: application/octet-stream\r\nAccept-Ranges: bytes\r\nETag: \"sha256-84d89877f0d4041efb6bf91a16f0248f2fd573e6af05c19f96bedb9f882f7882\"\r\nRepr-Digest: sha-256=:hNiYd/DUBB77a/kaFvAkjy/Vc+avBcGflr7bn4gveII=:\r\nConnection: close\r\n\r\n234"
     );
 }
@@ -377,7 +500,7 @@ async fn get_returns_artifact_bytes_and_headers() {
     let response = request(root, "GET").await;
 
     assert_eq!(
-        response,
+        crate::tests::without_date(&response),
         b"HTTP/1.1 200 OK\r\nContent-Length: 12\r\nContent-Type: application/octet-stream\r\nAccept-Ranges: bytes\r\nETag: \"sha256-a30942b15ac095ef2affc86c12615bcc7c4f575cad43f7b036b68fd2d73017b5\"\r\nRepr-Digest: sha-256=:owlCsVrAle8q/8hsEmFbzHxPV1ytQ/ewNraP0tcwF7U=:\r\nConnection: close\r\n\r\nrobot update"
     );
 }
@@ -408,7 +531,7 @@ async fn head_returns_headers_without_body() {
     let response = request(root, "HEAD").await;
 
     assert_eq!(
-        response,
+        crate::tests::without_date(&response),
         b"HTTP/1.1 200 OK\r\nContent-Length: 12\r\nContent-Type: application/octet-stream\r\nAccept-Ranges: bytes\r\nETag: \"sha256-a30942b15ac095ef2affc86c12615bcc7c4f575cad43f7b036b68fd2d73017b5\"\r\nRepr-Digest: sha-256=:owlCsVrAle8q/8hsEmFbzHxPV1ytQ/ewNraP0tcwF7U=:\r\nConnection: close\r\n\r\n"
     );
 }

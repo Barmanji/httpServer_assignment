@@ -32,6 +32,20 @@ pub(crate) fn empty_root() -> EmptyRoot {
     EmptyRoot { root, path }
 }
 
+pub(crate) fn without_date(response: &[u8]) -> Vec<u8> {
+    let start = response
+        .windows(b"Date: ".len())
+        .position(|window| window == b"Date: ")
+        .expect("response must include Date");
+    let end = response[start..]
+        .windows(2)
+        .position(|window| window == b"\r\n")
+        .expect("Date field must end with CRLF")
+        + start
+        + 2;
+    [response[..start].to_vec(), response[end..].to_vec()].concat()
+}
+
 impl Drop for EmptyRoot {
     fn drop(&mut self) {
         fs::remove_dir_all(&self.path).unwrap();

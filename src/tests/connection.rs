@@ -43,11 +43,15 @@ async fn shutdown_stops_idle_keep_alive_connection() {
         .write_all(b"HEAD /missing HTTP/1.1\r\nHost: local\r\n\r\n")
         .await
         .expect("request should send");
-    let mut response = vec![0; b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n".len()];
-    client
-        .read_exact(&mut response)
-        .await
-        .expect("first response should arrive");
+    let mut response = Vec::new();
+    let mut byte = [0; 1];
+    while !response.ends_with(b"\r\n\r\n") {
+        client
+            .read_exact(&mut byte)
+            .await
+            .expect("first response should arrive");
+        response.push(byte[0]);
+    }
     shutdown_tx
         .send(true)
         .expect("shutdown receiver should exist");
@@ -122,6 +126,29 @@ async fn shutdown_waits_for_active_artifact_download() {
 
     assert!(header.starts_with(b"HTTP/1.1 200 OK\r\n"));
     assert_eq!(body, expected);
+}
+
+// TEST:(Integration): Listener closes before active tasks finish draining.
+#[tokio::test]
+async fn shutdown_closes_listener_before_draining_tasks() {
+    let listener = bind_listener(0).await.expect("listener should bind");
+    let address = listener.local_addr().expect("listener address");
+    let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
+    let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+    let mut tasks = tokio::task::JoinSet::new();
+    tasks.spawn(async move {
+        shutdown_rx.changed().await.expect("shutdown should arrive");
+        ready_tx.send(()).expect("test should observe draining");
+        release_rx.await.expect("task should be released");
+    });
+
+    let draining = tokio::spawn(crate::drain_connections(listener, shutdown_tx, tasks));
+    ready_rx.await.expect("active task should see shutdown");
+    assert!(TcpStream::connect(address).await.is_err());
+    assert!(!draining.is_finished());
+    release_tx.send(()).expect("active task should still run");
+    draining.await.expect("drain task should finish");
 }
 
 // TEST:(Integration): Accepts a real local TCP connection.
@@ -280,7 +307,7 @@ async fn slow_header_client_does_not_block_normal_request() {
         .expect("normal request should finish while slow headers remain open")
         .unwrap();
     assert_eq!(
-        response,
+        crate::tests::without_date(&response),
         b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
     );
     assert!(!slow_task.is_finished());

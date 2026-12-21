@@ -52,7 +52,7 @@ struct Cli {
     bind: IpAddr,
 
     /// Maximum accepted connections, including slow downloads.
-    #[arg(long, default_value_t = 1000)]
+    #[arg(long, default_value_t = 1032)]
     max_connections: usize,
 
     /// Absolute seconds allowed to receive each request header.
@@ -200,14 +200,54 @@ async fn handle_connection(
                 match request.method.as_str() {
                     "GET" | "HEAD" => match root.open_artifact(&request.target) {
                         Ok(file) => {
-                            let length = file.metadata()?.len();
-                            let digest_bytes = root.sha256(&file).await?;
+                            let (length, digest_bytes) = match artifact_details(&root, &file).await
+                            {
+                                Ok(details) => details,
+                                Err(error) => {
+                                    eprintln!("Artifact metadata error: {error}");
+                                    write_empty_response(
+                                        &mut stream,
+                                        Status::InternalServerError,
+                                        close,
+                                        write_timeout,
+                                        &metrics,
+                                    )
+                                    .await?;
+                                    if close {
+                                        return Ok(());
+                                    }
+                                    continue;
+                                }
+                            };
                             let digest = repr_digest(&digest_bytes);
                             let etag = strong_etag(&digest_bytes);
-                            if request
-                                .header("If-None-Match")
-                                .is_some_and(|value| if_none_match_matches(value, etag.as_bytes()))
+                            if request.header_values("If-Match").next().is_some()
+                                && !etag_condition_matches(
+                                    &request,
+                                    "If-Match",
+                                    etag.as_bytes(),
+                                    false,
+                                )
                             {
+                                write_empty_response(
+                                    &mut stream,
+                                    Status::PreconditionFailed,
+                                    close,
+                                    write_timeout,
+                                    &metrics,
+                                )
+                                .await?;
+                                if close {
+                                    return Ok(());
+                                }
+                                continue;
+                            }
+                            if etag_condition_matches(
+                                &request,
+                                "If-None-Match",
+                                etag.as_bytes(),
+                                true,
+                            ) {
                                 write_not_modified(
                                     &mut stream,
                                     &etag,
@@ -222,10 +262,16 @@ async fn handle_connection(
                                 continue;
                             }
                             let byte_range = if request.method == "GET" {
-                                request.header("Range").and_then(|range| {
-                                    let validator_matches = request
-                                        .header("If-Range")
-                                        .is_none_or(|if_range| if_range == etag.as_bytes());
+                                let mut ranges = request.header_values("Range");
+                                let range = ranges.next();
+                                range.filter(|_| ranges.next().is_none()).and_then(|range| {
+                                    let mut validators = request.header_values("If-Range");
+                                    let validator_matches =
+                                        match (validators.next(), validators.next()) {
+                                            (None, None) => true,
+                                            (Some(value), None) => value == etag.as_bytes(),
+                                            _ => false,
+                                        };
                                     validator_matches.then(|| parse_ranges(range)).flatten()
                                 })
                             } else {
@@ -325,10 +371,14 @@ async fn handle_connection(
                                 }
                             }
                         }
-                        Err(_) => {
+                        Err(error) => {
+                            let status = artifact_error_status(&error);
+                            if status == Status::InternalServerError {
+                                eprintln!("Artifact open error: {error}");
+                            }
                             write_empty_response(
                                 &mut stream,
-                                Status::NotFound,
+                                status,
                                 close,
                                 write_timeout,
                                 &metrics,
@@ -384,6 +434,36 @@ async fn handle_connection(
     }
 }
 
+async fn artifact_details(
+    root: &ArtifactRoot,
+    file: &std::fs::File,
+) -> io::Result<(u64, [u8; 32])> {
+    let length = file.metadata()?.len();
+    let digest = root.sha256(file).await?;
+    Ok((length, digest))
+}
+
+fn artifact_error_status(error: &io::Error) -> Status {
+    if matches!(
+        error.kind(),
+        io::ErrorKind::NotFound | io::ErrorKind::InvalidInput
+    ) || matches!(
+        error.raw_os_error(),
+        Some(code) if [
+            rustix::io::Errno::LOOP.raw_os_error(),
+            rustix::io::Errno::XDEV.raw_os_error(),
+            rustix::io::Errno::NOTDIR.raw_os_error(),
+            rustix::io::Errno::NAMETOOLONG.raw_os_error(),
+        ].contains(&code)
+    ) {
+        Status::NotFound
+    } else if error.kind() == io::ErrorKind::PermissionDenied {
+        Status::Forbidden
+    } else {
+        Status::InternalServerError
+    }
+}
+
 async fn wait_for_shutdown() -> io::Result<()> {
     #[cfg(unix)]
     {
@@ -400,11 +480,52 @@ async fn wait_for_shutdown() -> io::Result<()> {
     }
 }
 
-fn if_none_match_matches(header: &[u8], current_etag: &[u8]) -> bool {
-    header.split(|byte| *byte == b',').any(|candidate| {
-        let candidate = candidate.trim_ascii();
-        candidate == b"*" || candidate.strip_prefix(b"W/").unwrap_or(candidate) == current_etag
+fn etag_condition_matches(request: &http::Request, name: &str, current: &[u8], weak: bool) -> bool {
+    let mut fields = request.header_values(name);
+    if let Some(first) = fields.next()
+        && first.trim_ascii() == b"*"
+        && fields.next().is_none()
+    {
+        return true;
+    }
+    request.header_values(name).any(|field| {
+        let mut quoted = false;
+        let mut start = 0;
+        for (index, byte) in field.iter().enumerate() {
+            if *byte == b'"' {
+                quoted = !quoted;
+            } else if *byte == b',' && !quoted {
+                if etag_candidate_matches(&field[start..index], current, weak) {
+                    return true;
+                }
+                start = index + 1;
+            }
+        }
+        etag_candidate_matches(&field[start..], current, weak)
     })
+}
+
+fn etag_candidate_matches(candidate: &[u8], current: &[u8], weak: bool) -> bool {
+    let candidate = candidate.trim_ascii();
+    (if weak {
+        candidate.strip_prefix(b"W/").unwrap_or(candidate)
+    } else {
+        candidate
+    }) == current
+}
+
+async fn drain_connections(
+    listener: TcpListener,
+    shutdown_tx: watch::Sender<bool>,
+    mut connections: JoinSet<()>,
+) {
+    drop(listener);
+    shutdown_tx.send_replace(true);
+    while let Some(result) = connections.join_next().await {
+        if let Err(error) = result {
+            eprintln!("Connection task failed: {error}");
+        }
+    }
 }
 
 #[tokio::main]
@@ -456,11 +577,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
-    shutdown_tx.send_replace(true);
-    while let Some(result) = connections.join_next().await {
-        if let Err(error) = result {
-            eprintln!("Connection task failed: {error}");
-        }
-    }
+    drain_connections(listener, shutdown_tx, connections).await;
     Ok(())
 }

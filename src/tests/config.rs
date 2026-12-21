@@ -17,6 +17,15 @@ fn parses_root_and_port_from_command_line() {
     assert_eq!(cli.port, 8080);
 }
 
+// TEST:(unit): Default cap reserves slots beyond one thousand downloads.
+#[test]
+fn default_connection_limit_keeps_operational_headroom() {
+    let cli = Cli::try_parse_from(["artifact-server", "--root", "./artifacts"])
+        .expect("default CLI should parse");
+
+    assert_eq!(cli.max_connections, 1_032);
+}
+
 // TEST:(Integration): Configured loopback bind excludes public interfaces.
 #[tokio::test]
 async fn binds_to_configured_loopback_address() {

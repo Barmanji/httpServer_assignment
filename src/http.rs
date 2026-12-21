@@ -1,4 +1,7 @@
-use std::{io, time::Duration};
+use std::{
+    io,
+    time::{Duration, SystemTime},
+};
 
 use tokio::net::TcpStream;
 use tokio::{
@@ -11,6 +14,10 @@ use crate::range::ByteRange;
 
 const MAX_HEADER_BYTES: usize = 8 * 1024;
 const MAX_HEADERS: usize = 64;
+
+fn date_header() -> String {
+    format!("Date: {}\r\n", httpdate::fmt_http_date(SystemTime::now()))
+}
 
 #[derive(Debug)]
 pub(crate) struct Request {
@@ -27,6 +34,13 @@ impl Request {
             .map(|(_, value)| value.as_slice())
     }
 
+    pub(crate) fn header_values<'a>(&'a self, name: &'a str) -> impl Iterator<Item = &'a [u8]> {
+        self.headers
+            .iter()
+            .filter(move |(header_name, _)| header_name.eq_ignore_ascii_case(name))
+            .map(|(_, value)| value.as_slice())
+    }
+
     pub(crate) fn connection_close(&self) -> bool {
         self.headers.iter().any(|(name, value)| {
             name.eq_ignore_ascii_case("Connection")
@@ -37,11 +51,15 @@ impl Request {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum Status {
     BadRequest,
+    PreconditionFailed,
+    Forbidden,
     NotFound,
     MethodNotAllowed,
     RequestTimeout,
+    InternalServerError,
 }
 
 pub(crate) async fn write_all_with_progress<W>(
@@ -99,8 +117,9 @@ pub(crate) async fn write_metrics_response(
     progress_timeout: Duration,
 ) -> io::Result<()> {
     let connection = if close { "Connection: close\r\n" } else { "" };
+    let date = date_header();
     let head = format!(
-        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nContent-Type: text/plain; version=0.0.4; charset=utf-8\r\n{connection}\r\n",
+        "HTTP/1.1 200 OK\r\n{date}Content-Length: {}\r\nContent-Type: text/plain; version=0.0.4; charset=utf-8\r\n{connection}\r\n",
         body.len()
     );
     write_all_with_progress(stream, head.as_bytes(), progress_timeout).await?;
@@ -120,8 +139,9 @@ pub(crate) async fn write_file_headers(
     metrics: &Metrics,
 ) -> io::Result<()> {
     let connection = if close { "Connection: close\r\n" } else { "" };
+    let date = date_header();
     let head = format!(
-        "HTTP/1.1 200 OK\r\nContent-Length: {length}\r\nContent-Type: application/octet-stream\r\nAccept-Ranges: bytes\r\nETag: {etag}\r\nRepr-Digest: {digest}\r\n{connection}\r\n"
+        "HTTP/1.1 200 OK\r\n{date}Content-Length: {length}\r\nContent-Type: application/octet-stream\r\nAccept-Ranges: bytes\r\nETag: {etag}\r\nRepr-Digest: {digest}\r\n{connection}\r\n"
     );
     write_all_with_progress(stream, head.as_bytes(), progress_timeout).await?;
     metrics.record_response(200);
@@ -150,8 +170,9 @@ pub(crate) async fn write_range_headers(
     };
     let length = end - start + 1;
     let connection = if close { "Connection: close\r\n" } else { "" };
+    let date = date_header();
     let head = format!(
-        "HTTP/1.1 206 Partial Content\r\nContent-Length: {length}\r\nContent-Range: bytes {start}-{end}/{total}\r\nContent-Type: application/octet-stream\r\nAccept-Ranges: bytes\r\nETag: {etag}\r\nRepr-Digest: {digest}\r\n{connection}\r\n"
+        "HTTP/1.1 206 Partial Content\r\n{date}Content-Length: {length}\r\nContent-Range: bytes {start}-{end}/{total}\r\nContent-Type: application/octet-stream\r\nAccept-Ranges: bytes\r\nETag: {etag}\r\nRepr-Digest: {digest}\r\n{connection}\r\n"
     );
     write_all_with_progress(stream, head.as_bytes(), progress_timeout).await?;
     metrics.record_response(206);
@@ -166,8 +187,9 @@ pub(crate) async fn write_unsatisfiable_range(
     metrics: &Metrics,
 ) -> io::Result<()> {
     let connection = if close { "Connection: close\r\n" } else { "" };
+    let date = date_header();
     let head = format!(
-        "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Length: 0\r\nContent-Range: bytes */{total}\r\n{connection}\r\n"
+        "HTTP/1.1 416 Range Not Satisfiable\r\n{date}Content-Length: 0\r\nContent-Range: bytes */{total}\r\n{connection}\r\n"
     );
     write_all_with_progress(stream, head.as_bytes(), progress_timeout).await?;
     metrics.record_response(416);
@@ -231,8 +253,9 @@ pub(crate) async fn write_multipart_headers(
     metrics: &Metrics,
 ) -> io::Result<()> {
     let connection = if close { "Connection: close\r\n" } else { "" };
+    let date = date_header();
     let head = format!(
-        "HTTP/1.1 206 Partial Content\r\nContent-Length: {length}\r\nContent-Type: multipart/byteranges; boundary={boundary}\r\nAccept-Ranges: bytes\r\nETag: {etag}\r\nRepr-Digest: {digest}\r\n{connection}\r\n"
+        "HTTP/1.1 206 Partial Content\r\n{date}Content-Length: {length}\r\nContent-Type: multipart/byteranges; boundary={boundary}\r\nAccept-Ranges: bytes\r\nETag: {etag}\r\nRepr-Digest: {digest}\r\n{connection}\r\n"
     );
     write_all_with_progress(stream, head.as_bytes(), progress_timeout).await?;
     metrics.record_response(206);
@@ -247,7 +270,8 @@ pub(crate) async fn write_not_modified(
     metrics: &Metrics,
 ) -> io::Result<()> {
     let connection = if close { "Connection: close\r\n" } else { "" };
-    let head = format!("HTTP/1.1 304 Not Modified\r\nETag: {etag}\r\n{connection}\r\n");
+    let date = date_header();
+    let head = format!("HTTP/1.1 304 Not Modified\r\n{date}ETag: {etag}\r\n{connection}\r\n");
     write_all_with_progress(stream, head.as_bytes(), progress_timeout).await?;
     metrics.record_response(304);
     Ok(())
@@ -262,6 +286,8 @@ pub(crate) async fn write_empty_response(
 ) -> io::Result<()> {
     let (status_line, allow, code) = match status {
         Status::BadRequest => ("HTTP/1.1 400 Bad Request", "", 400),
+        Status::PreconditionFailed => ("HTTP/1.1 412 Precondition Failed", "", 412),
+        Status::Forbidden => ("HTTP/1.1 403 Forbidden", "", 403),
         Status::NotFound => ("HTTP/1.1 404 Not Found", "", 404),
         Status::MethodNotAllowed => (
             "HTTP/1.1 405 Method Not Allowed",
@@ -269,9 +295,11 @@ pub(crate) async fn write_empty_response(
             405,
         ),
         Status::RequestTimeout => ("HTTP/1.1 408 Request Timeout", "", 408),
+        Status::InternalServerError => ("HTTP/1.1 500 Internal Server Error", "", 500),
     };
     let connection = if close { "Connection: close\r\n" } else { "" };
-    let head = format!("{status_line}\r\nContent-Length: 0\r\n{allow}{connection}\r\n");
+    let date = date_header();
+    let head = format!("{status_line}\r\n{date}Content-Length: 0\r\n{allow}{connection}\r\n");
     write_all_with_progress(stream, head.as_bytes(), progress_timeout).await?;
     metrics.record_response(code);
     Ok(())

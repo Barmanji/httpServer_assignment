@@ -136,7 +136,7 @@ async fn server_returns_request_timeout_for_slow_headers() {
         .expect("timeout should be handled with an HTTP response");
 
     assert_eq!(
-        response,
+        crate::tests::without_date(&response),
         b"HTTP/1.1 408 Request Timeout\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
     );
 }
@@ -195,12 +195,16 @@ async fn serves_two_requests_on_a_persistent_connection() {
         .expect("first request should be sent");
 
     let expected = b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n";
-    let mut first = vec![0; expected.len()];
-    timeout(Duration::from_secs(1), client.read_exact(&mut first))
-        .await
-        .expect("first response should arrive")
-        .expect("first response should be complete");
-    assert_eq!(first, expected);
+    let mut first = Vec::new();
+    let mut byte = [0; 1];
+    while !first.ends_with(b"\r\n\r\n") {
+        timeout(Duration::from_secs(1), client.read_exact(&mut byte))
+            .await
+            .expect("first response should arrive")
+            .expect("first response should be complete");
+        first.push(byte[0]);
+    }
+    assert_eq!(crate::tests::without_date(&first), expected);
 
     client
         .write_all(b"HEAD /second HTTP/1.1\r\nHost: local\r\nConnection: close\r\n\r\n")
@@ -212,7 +216,7 @@ async fn serves_two_requests_on_a_persistent_connection() {
         .expect("server should close after second response")
         .expect("second response should be read");
     assert_eq!(
-        second,
+        crate::tests::without_date(&second),
         b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
     );
     task.await.expect("server task should finish");
@@ -233,7 +237,7 @@ async fn malformed_request_gets_bad_request_response() {
         .await
         .expect("response should be read");
     assert_eq!(
-        response,
+        crate::tests::without_date(&response),
         b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
     );
     task.await.expect("server task should finish");
@@ -256,7 +260,7 @@ async fn unsupported_method_gets_method_not_allowed() {
         .await
         .expect("response should be read");
     assert_eq!(
-        response,
+        crate::tests::without_date(&response),
         b"HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\nAllow: GET, HEAD\r\nConnection: close\r\n\r\n"
     );
     task.await.expect("server task should finish");

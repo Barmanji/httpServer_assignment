@@ -18,10 +18,6 @@ use crate::{
 
 const STREAM_BUFFER_BYTES: usize = 16 * 1024;
 
-#[allow(
-    dead_code,
-    reason = "connected to successful GET responses in Stage 08"
-)]
 pub(crate) async fn stream_file(
     file: std::fs::File,
     output: &mut TcpStream,

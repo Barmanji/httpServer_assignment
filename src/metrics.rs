@@ -1,6 +1,6 @@
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
-const STATUSES: [u16; 8] = [200, 206, 304, 400, 404, 405, 408, 416];
+const STATUSES: [u16; 11] = [200, 206, 304, 400, 403, 404, 405, 408, 412, 416, 500];
 
 pub(crate) struct Metrics {
     active_connections: AtomicUsize,
