@@ -117,6 +117,8 @@ The application runs under a dedicated non-root user with read-only access to `/
 
 The deployed server has been tested for HTTPS, byte ranges, multipart ranges, conditional requests, query parameters, and interrupted download resume.
 
+The deployment files and concise reproduction instructions are in [deployment/README.md](deployment/README.md). On the EC2 host, run `sudo ./deployment/setup.sh` from a writable checkout, review and apply the documented Nginx global worker settings, then run the interactive `sudo certbot --nginx -d server.barmanji.com` after confirming DNS and security-group access. The setup builds a native release binary, installs the systemd unit and Nginx proxy, and retains an existing published artifact. Deployment details are based on the provided production description; this repository change did not independently access or modify the live EC2 host.
+
 ## Assumptions and Known Limitations
 
 - Artifacts are immutable after publication and replaced atomically.

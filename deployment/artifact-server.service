@@ -1,0 +1,27 @@
+[Unit]
+Description=Peppermint Robotics Artifact Server
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+User=artifact-server
+Group=artifact-server
+WorkingDirectory=/srv/artifacts
+ExecStart=/usr/local/bin/artifact-server --root /srv/artifacts --bind 127.0.0.1 --port 8080 --max-connections 1032
+Restart=on-failure
+RestartSec=3s
+KillSignal=SIGTERM
+TimeoutStopSec=infinity
+LimitNOFILE=65536
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadOnlyPaths=/srv/artifacts
+CapabilityBoundingSet=
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target
