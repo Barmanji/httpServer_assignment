@@ -29,7 +29,7 @@ Download with the Rust client:
 ./target/release/artifact-client --url http://localhost:8080/update.bin --output ./update.bin
 ```
 
-The client stores incomplete bytes in `.part` and the validator in `.part.meta`, retries interrupted requests, verifies the final size and SHA-256 digest, then atomically renames the verified file. It currently supports `http://` URLs only.
+The client uses reqwest for HTTP/HTTPS transport. It stores incomplete bytes in `.part` and the source URL, validator, size, and digest in `.part.meta`. It retries interrupted requests, verifies the final size and SHA-256 digest, then atomically renames the verified file. TLS certificate checks remain enabled; redirects and response decompression are disabled to preserve byte-range identity.
 
 ## Architecture and security
 
@@ -53,7 +53,7 @@ Measured results and limitations are in [reports/load-test.md](reports/load-test
 
 ## Assumptions, known gaps, and next improvements
 
-Artifacts are immutable after publication and replaced atomically. Per-connection bandwidth limits are independent; no aggregate bandwidth limit is available. The client supports HTTP only, so it cannot download from the public HTTPS endpoint. Direct server responses omit the RFC 9110 `Date` header, and the server does not evaluate `If-Match` or date-based request preconditions. Unexpected artifact I/O failures can return 404 or close the connection without a 5xx response. Public EC2 and Nginx verification has not been run. With another week, I would close those gaps and run longer WAN-like tests with fully completed transfers.
+Artifacts are immutable after publication and replaced atomically. Per-connection bandwidth limits are independent; no aggregate bandwidth limit is available. Direct server responses omit the RFC 9110 `Date` header, and the server does not evaluate `If-Match` or date-based request preconditions. Unexpected artifact I/O failures can return 404 or close the connection without a 5xx response. Public EC2 and Nginx verification has not been run. With another week, I would close those gaps and run longer WAN-like tests with fully completed transfers.
 
 ## AI tools
 

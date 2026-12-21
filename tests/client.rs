@@ -57,6 +57,13 @@ async fn read_request(stream: &mut tokio::net::TcpStream) -> String {
     String::from_utf8(request).unwrap()
 }
 
+fn header_value<'a>(request: &'a str, name: &str) -> Option<&'a str> {
+    request.lines().find_map(|line| {
+        let (header, value) = line.split_once(':')?;
+        header.eq_ignore_ascii_case(name).then_some(value.trim())
+    })
+}
+
 impl Drop for Fixture {
     fn drop(&mut self) {
         fs::remove_dir_all(&self.0).unwrap();
@@ -97,7 +104,11 @@ async fn downloads_content_length_body_to_output() {
     let request = server.await.expect("mock server should finish");
     let request = String::from_utf8(request).expect("request should be ASCII");
     assert!(request.starts_with("GET /nested/update.bin?channel=stable HTTP/1.1\r\n"));
-    assert!(request.contains("Host: 127.0.0.1:"));
+    assert!(
+        header_value(&request, "Host")
+            .unwrap()
+            .starts_with("127.0.0.1:")
+    );
     assert_eq!(fs::read(&output).unwrap(), b"hello world");
     assert!(!output.with_extension("bin.part").exists());
 }
@@ -115,15 +126,15 @@ async fn resumes_interrupted_download_with_version_validator() {
     let server = tokio::spawn(async move {
         let (mut first, _) = listener.accept().await.unwrap();
         let first_request = read_request(&mut first).await;
-        assert!(!first_request.contains("Range:"));
+        assert!(header_value(&first_request, "Range").is_none());
         first.write_all(format!("HTTP/1.1 200 OK\r\nContent-Length: 11\r\nETag: {etag}\r\nRepr-Digest: {digest}\r\n\r\nhello").as_bytes()).await.unwrap();
         drop(first);
 
         let (mut second, _) = listener.accept().await.unwrap();
         let resumed = read_request(&mut second).await;
         assert!(fs::read_to_string(&sidecar).unwrap().contains(&etag));
-        assert!(resumed.contains("Range: bytes=5-\r\n"));
-        assert!(resumed.contains(&format!("If-Range: {etag}\r\n")));
+        assert_eq!(header_value(&resumed, "Range"), Some("bytes=5-"));
+        assert_eq!(header_value(&resumed, "If-Range"), Some(etag.as_str()));
         second.write_all(format!("HTTP/1.1 206 Partial Content\r\nContent-Length: 6\r\nContent-Range: bytes 5-10/11\r\nETag: {etag}\r\nRepr-Digest: {digest}\r\n\r\n world").as_bytes()).await.unwrap();
     });
 
@@ -151,7 +162,7 @@ async fn rejects_incorrect_resume_offset_without_appending() {
 
         let (mut second, _) = listener.accept().await.unwrap();
         let request = read_request(&mut second).await;
-        assert!(request.contains("Range: bytes=5-\r\n"));
+        assert_eq!(header_value(&request, "Range"), Some("bytes=5-"));
         second.write_all(format!("HTTP/1.1 206 Partial Content\r\nContent-Length: 7\r\nContent-Range: bytes 4-10/11\r\nETag: {etag}\r\nRepr-Digest: {digest}\r\n\r\no world").as_bytes()).await.unwrap();
     });
 
@@ -185,8 +196,8 @@ async fn restarts_when_if_range_returns_a_new_version() {
 
         let (mut second, _) = listener.accept().await.unwrap();
         let resumed = read_request(&mut second).await;
-        assert!(resumed.contains("Range: bytes=4-\r\n"));
-        assert!(resumed.contains(&format!("If-Range: {old_etag}\r\n")));
+        assert_eq!(header_value(&resumed, "Range"), Some("bytes=4-"));
+        assert_eq!(header_value(&resumed, "If-Range"), Some(old_etag.as_str()));
         second.write_all(format!("HTTP/1.1 200 OK\r\nContent-Length: 9\r\nETag: {new_etag}\r\nRepr-Digest: {new_digest}\r\n\r\nnew image").as_bytes()).await.unwrap();
     });
 
@@ -213,20 +224,82 @@ async fn rejects_wrong_digest_without_publishing() {
     assert!(!output.exists());
 }
 
-// TEST:(Integration): Rejects LF-only response framing.
+// TEST:(Integration): Different source URLs cannot reuse saved partial bytes.
 #[tokio::test]
-async fn rejects_lf_only_response_headers() {
+async fn ignores_partial_file_from_another_source_url() {
+    let fixture = Fixture::new();
+    let output = fixture.0.join("update.bin");
+    let old_body = b"old artifact";
+    let (old_etag, old_digest) = validators(old_body);
+    let new_body = b"new artifact";
+    let (new_etag, new_digest) = validators(new_body);
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let old_url = format!("http://127.0.0.1:{port}/old.bin");
+    let new_url = format!("http://127.0.0.1:{port}/new.bin");
+    fs::write(format!("{}.part", output.display()), b"old ").unwrap();
+    fs::write(
+        format!("{}.part.meta", output.display()),
+        format!("v2\n{old_url}\n{old_etag}\n12\n{old_digest}\n"),
+    )
+    .unwrap();
+    let server = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let request = read_request(&mut stream).await;
+        assert!(request.starts_with("GET /new.bin HTTP/1.1\r\n"));
+        stream
+            .write_all(
+                format!("HTTP/1.1 200 OK\r\nContent-Length: 12\r\nETag: {new_etag}\r\nRepr-Digest: {new_digest}\r\n\r\nnew artifact").as_bytes(),
+            )
+            .await
+            .unwrap();
+        assert!(header_value(&request, "Range").is_none());
+    });
+
+    client::download_resumable(&new_url, &output)
+        .await
+        .expect("different source must start fresh");
+    server.await.unwrap();
+    assert_eq!(fs::read(&output).unwrap(), new_body);
+}
+
+// TEST:(Integration): Encoded artifact bodies cannot alter ranged bytes.
+#[tokio::test]
+async fn rejects_encoded_artifact_response() {
     let fixture = Fixture::new();
     let output = fixture.0.join("update.bin");
     let (etag, digest) = validators(b"hello");
-    let response =
-        format!("HTTP/1.1 200 OK\nContent-Length: 5\nETag: {etag}\nRepr-Digest: {digest}\n\nhello");
+    let response = format!(
+        "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nContent-Encoding: gzip\r\nETag: {etag}\r\nRepr-Digest: {digest}\r\n\r\nhello"
+    );
     let (port, server) = serve_response(response.into_bytes()).await;
 
     let error = client::download_resumable(&format!("http://127.0.0.1:{port}/update.bin"), &output)
         .await
-        .expect_err("LF-only HTTP response must be rejected");
-    server.await.expect("mock server should finish");
+        .expect_err("encoded response must be rejected");
+    server.await.unwrap();
     assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+    assert!(!output.exists());
+}
+
+// TEST:(Integration): Rejects malformed HTTP response without publishing.
+#[tokio::test]
+async fn rejects_malformed_response_headers() {
+    let fixture = Fixture::new();
+    let output = fixture.0.join("update.bin");
+    let (etag, digest) = validators(b"hello");
+    let response = format!(
+        "HTTP/1.1 200 OK\r\nContent-Length: invalid\r\nETag: {etag}\r\nRepr-Digest: {digest}\r\n\r\nhello"
+    );
+    let (port, server) = serve_response(response.into_bytes()).await;
+
+    let error = client::download_resumable(&format!("http://127.0.0.1:{port}/update.bin"), &output)
+        .await
+        .expect_err("malformed HTTP response must be rejected");
+    server.await.expect("mock server should finish");
+    assert!(matches!(
+        error.kind(),
+        std::io::ErrorKind::InvalidData | std::io::ErrorKind::ConnectionAborted
+    ));
     assert!(!output.exists());
 }

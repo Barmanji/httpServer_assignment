@@ -6,104 +6,37 @@ use std::{
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use clap::Parser;
+use reqwest::{
+    Client, Url, Version as HttpVersion,
+    header::{
+        ACCEPT_ENCODING, CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_RANGE, ETAG, HeaderMap,
+        IF_RANGE, RANGE,
+    },
+    redirect::Policy,
+};
 use sha2::{Digest, Sha256};
 use tokio::{
     fs::{self, File, OpenOptions},
     io::{AsyncReadExt, AsyncWriteExt},
-    net::TcpStream,
-    time::{Instant, sleep, timeout, timeout_at},
+    time::sleep,
 };
 
-const MAX_RESPONSE_HEADER_BYTES: usize = 16 * 1024;
-const MAX_RESPONSE_HEADERS: usize = 64;
 const CLIENT_BUFFER_BYTES: usize = 16 * 1024;
 const MAX_ATTEMPTS: usize = 5;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
-const HEADER_TIMEOUT: Duration = Duration::from_secs(10);
 const READ_PROGRESS_TIMEOUT: Duration = Duration::from_secs(60);
+const MAX_SIDECAR_BYTES: u64 = 4096;
 
 #[derive(Debug, Parser)]
-#[command(version, about = "Download an artifact over HTTP")]
+#[command(version, about = "Download an artifact over HTTP or HTTPS")]
 struct Cli {
-    /// HTTP URL of the artifact to download.
+    /// HTTP or HTTPS URL of the artifact to download.
     #[arg(long)]
     url: String,
 
     /// Destination path to publish after verification.
     #[arg(long)]
     output: PathBuf,
-}
-
-struct HttpUrl {
-    host: String,
-    host_header: String,
-    port: u16,
-    target: String,
-}
-
-impl HttpUrl {
-    fn parse(value: &str) -> io::Result<Self> {
-        let rest = value
-            .strip_prefix("http://")
-            .ok_or_else(|| invalid("only http:// URLs are supported"))?;
-        if rest.contains('#') {
-            return Err(invalid("URL fragments are unsupported"));
-        }
-        let split = rest.find(['/', '?']).unwrap_or(rest.len());
-        let authority = &rest[..split];
-        if authority.contains('@') {
-            return Err(invalid("URL user information is unsupported"));
-        }
-        let path = &rest[split..];
-        if authority.is_empty() || authority.bytes().any(|byte| byte <= b' ' || byte >= 0x7f) {
-            return Err(invalid("URL authority is empty or invalid"));
-        }
-
-        let (host, port) = if let Some(bracketed) = authority.strip_prefix('[') {
-            let close = bracketed
-                .find(']')
-                .ok_or_else(|| invalid("invalid IPv6 URL host"))?;
-            let host = &bracketed[..close];
-            let suffix = &bracketed[close + 1..];
-            let port = if suffix.is_empty() {
-                80
-            } else {
-                suffix
-                    .strip_prefix(':')
-                    .ok_or_else(|| invalid("invalid URL port"))?
-                    .parse()
-                    .map_err(|_| invalid("invalid URL port"))?
-            };
-            (host.to_owned(), port)
-        } else if let Some((host, port)) = authority.rsplit_once(':') {
-            if host.contains(':') {
-                return Err(invalid("IPv6 URL hosts must use brackets"));
-            }
-            (
-                host.to_owned(),
-                port.parse().map_err(|_| invalid("invalid URL port"))?,
-            )
-        } else {
-            (authority.to_owned(), 80)
-        };
-        if host.is_empty() || port == 0 {
-            return Err(invalid("URL host and port must be valid"));
-        }
-        let target = match path {
-            "" => "/".to_owned(),
-            value if value.starts_with('?') => format!("/{value}"),
-            value => value.to_owned(),
-        };
-        if target.bytes().any(|byte| byte <= b' ' || byte == 0x7f) {
-            return Err(invalid("URL path contains an invalid character"));
-        }
-        Ok(Self {
-            host,
-            host_header: authority.to_owned(),
-            port,
-            target,
-        })
-    }
 }
 
 fn part_path(output: &Path) -> PathBuf {
@@ -120,6 +53,7 @@ fn metadata_path(output: &Path) -> PathBuf {
 
 #[derive(Clone)]
 struct Version {
+    source_url: String,
     etag: String,
     total: u64,
     digest: [u8; 32],
@@ -134,10 +68,34 @@ struct ResponseHead {
 }
 
 pub(crate) async fn download_resumable(url: &str, output: &Path) -> io::Result<()> {
-    let url = HttpUrl::parse(url)?;
+    let url = Url::parse(url).map_err(|_| invalid("invalid artifact URL"))?;
+    if !matches!(url.scheme(), "http" | "https") || url.host().is_none() {
+        return Err(invalid("artifact URL must use HTTP or HTTPS"));
+    }
+    if url.fragment().is_some() || !url.username().is_empty() || url.password().is_some() {
+        return Err(invalid(
+            "URL fragments and user information are unsupported",
+        ));
+    }
+    let source_url = url.as_str();
+    if source_url.len() > 3000 {
+        return Err(invalid("artifact URL is too long to persist safely"));
+    }
+    let client = Client::builder()
+        .connect_timeout(CONNECT_TIMEOUT)
+        .read_timeout(READ_PROGRESS_TIMEOUT)
+        .redirect(Policy::none())
+        .http1_only()
+        .no_gzip()
+        .no_brotli()
+        .no_deflate()
+        .no_zstd()
+        .build()
+        .map_err(transport_error)?;
     let part = part_path(output);
     let sidecar = metadata_path(output);
     if let Some(version) = load_version(&sidecar).await?
+        && version.source_url == source_url
         && let Ok(metadata) = fs::metadata(&part).await
         && metadata.len() == version.total
     {
@@ -149,7 +107,7 @@ pub(crate) async fn download_resumable(url: &str, output: &Path) -> io::Result<(
     }
 
     for attempt in 0..MAX_ATTEMPTS {
-        match download_attempt(&url, &part, &sidecar).await {
+        match download_attempt(&client, &url, &part, &sidecar).await {
             Ok(version) => {
                 if let Err(error) = verify_part(&part, &version).await {
                     fs::remove_file(&part).await?;
@@ -167,8 +125,15 @@ pub(crate) async fn download_resumable(url: &str, output: &Path) -> io::Result<(
     unreachable!("every attempt returns or retries")
 }
 
-async fn download_attempt(url: &HttpUrl, part: &Path, sidecar: &Path) -> io::Result<Version> {
-    let saved = load_version(sidecar).await?;
+async fn download_attempt(
+    client: &Client,
+    url: &Url,
+    part: &Path,
+    sidecar: &Path,
+) -> io::Result<Version> {
+    let saved = load_version(sidecar)
+        .await?
+        .filter(|version| version.source_url == url.as_str());
     let offset = if let Some(version) = &saved {
         match fs::metadata(part).await {
             Ok(metadata) if metadata.len() < version.total => metadata.len(),
@@ -177,30 +142,22 @@ async fn download_attempt(url: &HttpUrl, part: &Path, sidecar: &Path) -> io::Res
     } else {
         0
     };
-    let mut stream = timeout(
-        CONNECT_TIMEOUT,
-        TcpStream::connect((url.host.as_str(), url.port)),
-    )
-    .await
-    .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "TCP connect timed out"))??;
-    let range = if offset > 0 {
+    let mut request = client.get(url.clone()).header(ACCEPT_ENCODING, "identity");
+    if offset > 0 {
         let version = saved
             .as_ref()
             .ok_or_else(|| invalid("missing saved version"))?;
-        format!("Range: bytes={offset}-\r\nIf-Range: {}\r\n", version.etag)
-    } else {
-        String::new()
-    };
-    let request = format!(
-        "GET {} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\nAccept-Encoding: identity\r\n{range}\r\n",
-        url.target, url.host_header
-    );
-    stream.write_all(request.as_bytes()).await?;
-    let (head, buffer, body_start) = read_response_head(&mut stream).await?;
+        request = request
+            .header(RANGE, format!("bytes={offset}-"))
+            .header(IF_RANGE, version.etag.as_str());
+    }
+    let mut response = request.send().await.map_err(transport_error)?;
+    let head = parse_resumable_headers(&response)?;
 
     let (mut file, version) = match head.status {
         200 => {
             let version = Version {
+                source_url: url.as_str().to_owned(),
                 etag: head.etag,
                 total: head.length,
                 digest: head.digest,
@@ -231,58 +188,17 @@ async fn download_attempt(url: &HttpUrl, part: &Path, sidecar: &Path) -> io::Res
         }
         _ => return Err(invalid("server returned an unsupported HTTP status")),
     };
-    let result = stream_body(&mut stream, &mut file, &buffer[body_start..], head.length).await;
+    let result = stream_body(&mut response, &mut file, head.length).await;
     file.flush().await?;
     result?;
     Ok(version)
 }
 
-async fn read_response_head(stream: &mut TcpStream) -> io::Result<(ResponseHead, Vec<u8>, usize)> {
-    let mut bytes = Vec::with_capacity(4096);
-    let deadline = Instant::now() + HEADER_TIMEOUT;
-    loop {
-        if let Some((head, end)) = parse_resumable_headers(&bytes)? {
-            return Ok((head, bytes, end));
-        }
-        if bytes.len() >= MAX_RESPONSE_HEADER_BYTES {
-            return Err(invalid("HTTP response headers exceed the size limit"));
-        }
-        let mut chunk = [0; 4096];
-        let capacity = (MAX_RESPONSE_HEADER_BYTES - bytes.len()).min(chunk.len());
-        let read = timeout_at(deadline, stream.read(&mut chunk[..capacity]))
-            .await
-            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "response headers timed out"))??;
-        if read == 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::UnexpectedEof,
-                "response headers ended early",
-            ));
-        }
-        bytes.extend_from_slice(&chunk[..read]);
-    }
-}
-
-fn parse_resumable_headers(bytes: &[u8]) -> io::Result<Option<(ResponseHead, usize)>> {
-    let mut headers = [httparse::EMPTY_HEADER; MAX_RESPONSE_HEADERS];
-    let mut parsed = httparse::Response::new(&mut headers);
-    let end = match parsed.parse(bytes) {
-        Ok(httparse::Status::Complete(end)) => end,
-        Ok(httparse::Status::Partial) => return Ok(None),
-        Err(_) => return Err(invalid("malformed HTTP response headers")),
-    };
-    if bytes[..end]
-        .iter()
-        .enumerate()
-        .any(|(index, byte)| *byte == b'\n' && (index == 0 || bytes[index - 1] != b'\r'))
-    {
-        return Err(invalid("HTTP response headers require CRLF line endings"));
-    }
-    if parsed.version != Some(1) {
+fn parse_resumable_headers(response: &reqwest::Response) -> io::Result<ResponseHead> {
+    if response.version() != HttpVersion::HTTP_11 {
         return Err(invalid("server did not return HTTP/1.1"));
     }
-    let status = parsed
-        .code
-        .ok_or_else(|| invalid("missing HTTP response status"))?;
+    let status = response.status().as_u16();
     if matches!(status, 408 | 429 | 500 | 502 | 503 | 504) {
         return Err(io::Error::new(
             io::ErrorKind::ConnectionAborted,
@@ -292,54 +208,59 @@ fn parse_resumable_headers(bytes: &[u8]) -> io::Result<Option<(ResponseHead, usi
     if status != 200 && status != 206 {
         return Err(invalid("server returned an unsupported HTTP status"));
     }
-    let mut length = None;
-    let mut etag = None;
-    let mut digest = None;
-    let mut content_range = None;
-    for header in parsed.headers.iter() {
-        let value =
-            std::str::from_utf8(header.value).map_err(|_| invalid("non-ASCII response header"))?;
-        if header.name.eq_ignore_ascii_case("Transfer-Encoding") {
-            return Err(invalid("transfer-encoded responses are unsupported"));
-        } else if header.name.eq_ignore_ascii_case("Content-Length") {
-            if length
-                .replace(
-                    value
-                        .parse()
-                        .map_err(|_| invalid("invalid Content-Length"))?,
-                )
-                .is_some()
-            {
-                return Err(invalid("duplicate Content-Length"));
-            }
-        } else if header.name.eq_ignore_ascii_case("ETag") {
-            if etag.replace(value.to_owned()).is_some() {
-                return Err(invalid("duplicate ETag"));
-            }
-        } else if header.name.eq_ignore_ascii_case("Repr-Digest") {
-            if digest.replace(parse_digest(value)?).is_some() {
-                return Err(invalid("duplicate Repr-Digest"));
-            }
-        } else if header.name.eq_ignore_ascii_case("Content-Range")
-            && content_range.replace(parse_content_range(value)?).is_some()
-        {
-            return Err(invalid("duplicate Content-Range"));
-        }
+    let headers = response.headers();
+    if headers.contains_key(reqwest::header::TRANSFER_ENCODING) {
+        return Err(invalid("transfer-encoded responses are unsupported"));
     }
-    let etag = etag.ok_or_else(|| invalid("missing ETag"))?;
+    if let Some(encoding) = optional_header(headers, CONTENT_ENCODING)?
+        && !encoding.eq_ignore_ascii_case("identity")
+    {
+        return Err(invalid("encoded artifact responses are unsupported"));
+    }
+    let length = required_header(headers, CONTENT_LENGTH)?
+        .parse()
+        .map_err(|_| invalid("invalid Content-Length"))?;
+    let etag = required_header(headers, ETAG)?.to_owned();
     if !valid_etag(&etag) {
         return Err(invalid("weak or invalid ETag"));
     }
-    Ok(Some((
-        ResponseHead {
-            status,
-            length: length.ok_or_else(|| invalid("missing Content-Length"))?,
-            etag,
-            digest: digest.ok_or_else(|| invalid("missing Repr-Digest"))?,
-            content_range,
-        },
-        end,
-    )))
+    let digest = parse_digest(required_header(
+        headers,
+        reqwest::header::HeaderName::from_static("repr-digest"),
+    )?)?;
+    let content_range = optional_header(headers, CONTENT_RANGE)?
+        .map(parse_content_range)
+        .transpose()?;
+    Ok(ResponseHead {
+        status,
+        length,
+        etag,
+        digest,
+        content_range,
+    })
+}
+
+fn required_header(headers: &HeaderMap, name: reqwest::header::HeaderName) -> io::Result<&str> {
+    optional_header(headers, name)?
+        .ok_or_else(|| invalid("missing required artifact response header"))
+}
+
+fn optional_header(
+    headers: &HeaderMap,
+    name: reqwest::header::HeaderName,
+) -> io::Result<Option<&str>> {
+    let mut values = headers.get_all(name).iter();
+    let value = values.next();
+    if values.next().is_some() {
+        return Err(invalid("duplicate artifact response header"));
+    }
+    value
+        .map(|value| {
+            value
+                .to_str()
+                .map_err(|_| invalid("non-ASCII response header"))
+        })
+        .transpose()
 }
 
 fn valid_etag(value: &str) -> bool {
@@ -388,36 +309,26 @@ fn parse_content_range(value: &str) -> io::Result<(u64, u64, u64)> {
 }
 
 async fn stream_body(
-    stream: &mut TcpStream,
+    response: &mut reqwest::Response,
     file: &mut File,
-    initial: &[u8],
     length: u64,
 ) -> io::Result<()> {
     let mut remaining = length;
-    let first = initial
-        .len()
-        .min(usize::try_from(remaining).unwrap_or(usize::MAX));
-    file.write_all(&initial[..first]).await?;
-    remaining -= first as u64;
-    let mut buffer = [0; CLIENT_BUFFER_BYTES];
     while remaining > 0 {
-        let maximum = remaining.min(buffer.len() as u64) as usize;
-        let read = timeout(READ_PROGRESS_TIMEOUT, stream.read(&mut buffer[..maximum]))
+        let chunk = response
+            .chunk()
             .await
-            .map_err(|_| {
-                io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    "response body stopped making progress",
-                )
-            })??;
-        if read == 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::UnexpectedEof,
-                "response body ended early",
-            ));
+            .map_err(transport_error)?
+            .ok_or_else(|| {
+                io::Error::new(io::ErrorKind::UnexpectedEof, "response body ended early")
+            })?;
+        if chunk.len() as u64 > remaining {
+            return Err(invalid("response body exceeds Content-Length"));
         }
-        file.write_all(&buffer[..read]).await?;
-        remaining -= read as u64;
+        for bytes in chunk.chunks(CLIENT_BUFFER_BYTES) {
+            file.write_all(bytes).await?;
+        }
+        remaining -= chunk.len() as u64;
     }
     Ok(())
 }
@@ -428,7 +339,7 @@ async fn load_version(path: &Path) -> io::Result<Option<Version>> {
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error),
     };
-    if metadata.len() > 512 {
+    if metadata.len() > MAX_SIDECAR_BYTES {
         return Ok(None);
     }
     let text = match fs::read_to_string(path).await {
@@ -437,12 +348,17 @@ async fn load_version(path: &Path) -> io::Result<Option<Version>> {
         Err(error) => return Err(error),
     };
     let mut lines = text.lines();
-    let (Some(etag), Some(total), Some(digest), None) =
-        (lines.next(), lines.next(), lines.next(), lines.next())
-    else {
+    let (Some("v2"), Some(source_url), Some(etag), Some(total), Some(digest), None) = (
+        lines.next(),
+        lines.next(),
+        lines.next(),
+        lines.next(),
+        lines.next(),
+        lines.next(),
+    ) else {
         return Ok(None);
     };
-    if !valid_etag(etag) {
+    if !valid_etag(etag) || source_url.is_empty() {
         return Ok(None);
     }
     let Ok(total) = total.parse() else {
@@ -452,6 +368,7 @@ async fn load_version(path: &Path) -> io::Result<Option<Version>> {
         return Ok(None);
     };
     Ok(Some(Version {
+        source_url: source_url.to_owned(),
         etag: etag.to_owned(),
         total,
         digest,
@@ -465,7 +382,8 @@ async fn save_version(path: &Path, version: &Version) -> io::Result<()> {
     let mut file = File::create(&temporary).await?;
     file.write_all(
         format!(
-            "{}\n{}\nsha-256=:{}:\n",
+            "v2\n{}\n{}\n{}\nsha-256=:{}:\n",
+            version.source_url,
             version.etag,
             version.total,
             STANDARD.encode(version.digest)
@@ -519,6 +437,17 @@ fn retryable(error: &io::Error) -> bool {
             | io::ErrorKind::TimedOut
             | io::ErrorKind::Interrupted
     )
+}
+
+fn transport_error(error: reqwest::Error) -> io::Error {
+    let kind = if error.is_timeout() {
+        io::ErrorKind::TimedOut
+    } else if error.is_connect() || error.is_body() || error.is_decode() {
+        io::ErrorKind::ConnectionAborted
+    } else {
+        io::ErrorKind::InvalidData
+    };
+    io::Error::new(kind, error)
 }
 
 fn invalid(message: &'static str) -> io::Error {
